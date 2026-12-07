@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WaveDock LANGUAGES CXX)
+project(WaveDock LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,10 +93,12 @@ add_executable(WaveDock
     src/ui/ChannelPanel.cpp
     src/ui/TerminalPanel.cpp
     src/ui/ControlPanel.cpp
+    assets/wavedock.rc
 )
 
 target_include_directories(WaveDock PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets
 )
 
 target_link_libraries(WaveDock PRIVATE
@@ -117,11 +119,13 @@ target_link_libraries(WaveDock PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(WaveDock PRIVATE /W4 /utf-8)
+    target_compile_options(WaveDock PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>)
     set_target_properties(WaveDock PROPERTIES WIN32_EXECUTABLE TRUE)
     target_link_options(WaveDock PRIVATE /ENTRY:mainCRTStartup)
 else()
-    target_compile_options(WaveDock PRIVATE -Wall -Wextra -Wpedantic -finput-charset=UTF-8 -fexec-charset=UTF-8)
+    target_compile_options(WaveDock PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -finput-charset=UTF-8 -fexec-charset=UTF-8>
+    )
     target_link_options(WaveDock PRIVATE
         -mwindows
         -static-libgcc

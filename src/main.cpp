@@ -1,4 +1,5 @@
 #include "app/App.hpp"
+#include "resource.h"
 #include "ui/Theme.hpp"
 
 #include "imgui.h"
@@ -191,6 +192,24 @@ int main(int argc, char** argv) {
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        wc.hInstance,
+        MAKEINTRESOURCEW(IDI_WAVEDOCK_ICON),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON),
+        GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        wc.hInstance,
+        MAKEINTRESOURCEW(IDI_WAVEDOCK_ICON),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (smoke_test && (wc.hIcon == nullptr || wc.hIconSm == nullptr)) {
+        if (com_initialized) CoUninitialize();
+        return 2;
+    }
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"WaveDockWindowClass";
     RegisterClassExW(&wc);

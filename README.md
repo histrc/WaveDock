@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/wavedock.png" width="96" alt="WaveDock Logo">
+</p>
+
 # WaveDock — 现代高性能 Windows 串口示波器与调参助手
 
 基于 **C++20 + DirectX 11 + Dear ImGui (Docking) + ImPlot v1.1** 从零构建的轻量级现代串口上位机，专为解决传统工具（如 VOFA+）在**高频波形缩放手感、轴锁定、追踪解耦与 UI 自由定制**上的痛点而设计。
@@ -20,8 +24,13 @@
 
 ```text
 ├── CMakeLists.txt                # CMake 构建配置（自动 FetchContent 拉取 ImGui & ImPlot）
+├── assets/
+│   ├── wavedock.ico              # Windows 多尺寸应用图标（16~256px）
+│   ├── wavedock.png              # 512px 高清图标原图
+│   └── wavedock.rc               # Windows 资源脚本（将图标嵌入 exe）
 ├── src/
 │   ├── main.cpp                  # Win32 窗口、DPI 感知、DirectX 11 初始化与主循环
+│   ├── resource.h                # Windows 资源 ID 定义
 │   ├── app/
 │   │   ├── App.hpp / .cpp        # 主应用协调器、数据管线、默认 Docking 布局定义
 │   ├── serial/
