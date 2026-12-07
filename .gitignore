@@ -1,0 +1,27 @@
+# Build outputs
+build/
+build_*/
+out/
+cmake-build-*/
+
+# IDE / Editor / Cache
+.cache/
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Runtime UI layouts and exports
+wavedock_layout.ini
+imgui.ini
+*.csv
+
+# Binaries and temporary files
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.tmp
