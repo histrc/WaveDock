@@ -18,7 +18,7 @@ struct TerminalEntry {
     std::string time_str;
     std::vector<uint8_t> raw_bytes;
     std::string text_line;
-    mutable std::string hex_line;
+    std::string hex_line;
 };
 
 class TerminalPanel {
@@ -26,6 +26,8 @@ public:
     void append_rx(std::span<const uint8_t> bytes);
     void append_tx(std::span<const uint8_t> bytes);
     void append_system(const std::string& msg, bool is_error = false);
+    void flush_pending_rx(bool discard_only = false);
+    void tick_idle_flush();
     void clear();
 
     void tick_timed_send(bool session_active,
@@ -38,11 +40,14 @@ public:
 private:
     void push_entry(TerminalEntry&& entry);
     void emit_tx(const std::function<void(std::span<const uint8_t>)>& send_callback);
+    void ensure_hex_line(TerminalEntry& e);
     void ensure_filter_cache();
-    bool matches_filter(const TerminalEntry& e) const;
+    void enforce_memory_budget();
+    bool matches_filter(TerminalEntry& e);
 
     std::deque<TerminalEntry> entries_;
     std::vector<uint8_t> rx_line_buf_;
+    std::chrono::steady_clock::time_point rx_buf_last_time_{};
     size_t total_stored_bytes_ = 0;
     size_t dropped_log_lines_ = 0;
     uint64_t next_entry_seq_ = 0;

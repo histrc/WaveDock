@@ -184,7 +184,8 @@ void ControlPanel::render(ImFont* mono_font,
                 if (mono_font) {
                     ImGui::PopFont();
                 }
-                if ((s.send_on_drag && changed) || ImGui::IsItemDeactivatedAfterEdit()) {
+                const bool should_send = s.send_on_drag ? changed : ImGui::IsItemDeactivatedAfterEdit();
+                if (should_send) {
                     send_slider(s, send_callback);
                 }
                 ImGui::SameLine(0.0f, 6.0f);

@@ -15,6 +15,7 @@ struct SimBatch {
     uint64_t first_sample_index = 0;
     size_t sample_count = 0;
     int sample_rate_hz = 1000;
+    std::chrono::steady_clock::time_point timestamp{};
 };
 
 /**

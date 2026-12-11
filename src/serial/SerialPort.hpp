@@ -4,7 +4,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -32,15 +33,20 @@ struct SerialEvent {
     enum class Kind {
         Data,
         RxOverflow,
+        CommError,
         Disconnected,
         TxError,
         ControlStatus
     };
 
     Kind kind = Kind::Data;
+    uint64_t session_id = 0;
     std::vector<uint8_t> bytes;
     std::chrono::steady_clock::time_point arrival_time{};
     size_t dropped_bytes = 0;
+    uint32_t comm_error_flags = 0;
+    bool notify_user = true;
+    bool resync = true;
     std::string message;
     bool dtr = false;
     bool rts = false;
@@ -53,11 +59,13 @@ std::vector<SerialPortInfo> enumerate_ports();
 
 /**
  * Single-owner overlapped Win32 serial port engine with non-blocking TX queue
- * and ordered RX/status event delivery.
+ * and ordered RX/status event delivery. open() and close() are serialized.
+ * Writes, control requests, counters and event drains may run concurrently
+ * with either. Callers must keep this object alive during public method calls.
  */
 class SerialPort {
 public:
-    SerialPort() = default;
+    SerialPort();
     ~SerialPort();
 
     SerialPort(const SerialPort&) = delete;
@@ -66,7 +74,8 @@ public:
     bool open(const SerialConfig& config, std::string* out_error = nullptr);
     void close();
 
-    bool is_open() const noexcept { return open_.load(std::memory_order_acquire); }
+    bool is_open() const noexcept;
+    uint64_t session_id() const noexcept { return session_seq_.load(std::memory_order_acquire); }
 
     /**
      * Drains all ordered RX, overflow, control status, error, and disconnect events.
@@ -81,45 +90,32 @@ public:
     void set_dtr(bool enable);
     void set_rts(bool enable);
 
-    uint64_t rx_bytes_total() const noexcept { return rx_bytes_total_.load(std::memory_order_relaxed); }
-    uint64_t rx_dropped_bytes() const noexcept { return rx_dropped_bytes_.load(std::memory_order_relaxed); }
-    uint64_t tx_bytes_total() const noexcept { return tx_bytes_total_.load(std::memory_order_relaxed); }
+    uint64_t rx_bytes_total() const noexcept;
+    uint64_t rx_raw_bytes_total() const noexcept;
+    uint64_t rx_dropped_bytes() const noexcept;
+    uint64_t rx_comm_errors() const noexcept;
+    uint64_t tx_bytes_total() const noexcept;
     std::string last_error() const;
 
 private:
-    void io_loop();
-    void enqueue_event(SerialEvent&& ev);
-    void set_last_error(const std::string& err);
+    struct SessionState;
+    struct EventSink;
+    struct Worker {
+        std::thread thread;
+        std::shared_future<void> done;
+    };
 
-    void* handle_ = nullptr;     // HANDLE
-    void* stop_event_ = nullptr; // HANDLE
-    void* wake_event_ = nullptr; // HANDLE
-    void* rx_event_ = nullptr;   // HANDLE
-    void* tx_event_ = nullptr;   // HANDLE
+    static void io_loop(const std::shared_ptr<SessionState>& state,
+                        const std::shared_ptr<EventSink>& sink);
+    void close_locked();
+    void reap_retired_workers();
 
-    std::atomic<bool> open_{false};
-    std::atomic<bool> accepting_writes_{false};
-    std::thread io_thread_;
-
-    mutable std::mutex event_mutex_;
-    std::vector<SerialEvent> event_queue_;
-    size_t queued_rx_bytes_ = 0;
-
-    mutable std::mutex tx_mutex_;
-    std::deque<uint8_t> tx_queue_;
-    bool pending_dtr_req_ = false;
-    bool pending_dtr_val_ = true;
-    bool pending_rts_req_ = false;
-    bool pending_rts_val_ = false;
-    bool actual_dtr_ = true;
-    bool actual_rts_ = false;
-
-    mutable std::mutex err_mutex_;
-    std::string last_error_;
-
-    std::atomic<uint64_t> rx_bytes_total_{0};
-    std::atomic<uint64_t> rx_dropped_bytes_{0};
-    std::atomic<uint64_t> tx_bytes_total_{0};
+    mutable std::mutex lifecycle_mutex_;
+    std::atomic<std::shared_ptr<SessionState>> session_;
+    const std::shared_ptr<EventSink> sink_;
+    std::atomic<uint64_t> session_seq_{0};
+    Worker worker_;
+    std::vector<Worker> retiring_workers_;
 };
 
 } // namespace wavedock

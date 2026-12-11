@@ -142,6 +142,7 @@ SimBatch SignalSimulator::generate_pending_batch(ProtocolType protocol) {
     }
 
     const auto cur = now();
+    batch.timestamp = cur;
     if (!started_) {
         started_ = true;
         start_time_ = cur;

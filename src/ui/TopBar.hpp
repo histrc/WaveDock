@@ -1,12 +1,29 @@
 #pragma once
 
+#include "core/RxActivity.hpp"
 #include "protocol/ProtocolParser.hpp"
 #include "serial/SerialPort.hpp"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace wavedock {
+
+struct TopBarMetrics {
+    double rx_kbps = 0.0;
+    double sample_hz = 0.0;
+    float fps = 0.0f;
+    RxActivityState rx_state = RxActivityState::Disconnected;
+    double last_rx_age_sec = -1.0;
+    uint64_t total_rx_bytes = 0;
+    uint64_t raw_rx_bytes = 0;
+    ProtocolType protocol = ProtocolType::FireWater;
+    bool simulator_paused = false;
+    uint64_t total_parsed_frames = 0;
+    uint64_t dropped_bytes = 0;
+    uint64_t comm_errors = 0;
+};
 
 struct TopBarState {
     std::vector<SerialPortInfo> ports;
@@ -38,6 +55,8 @@ struct TopBarActions {
 
 class TopBar {
 public:
+    static float bar_height(float dpi_scale) noexcept;
+
     TopBarState& state() { return state_; }
     const TopBarState& state() const { return state_; }
 
@@ -47,9 +66,8 @@ public:
 
     TopBarActions render(bool serial_connected,
                          bool simulator_active,
-                         double rx_kbps,
-                         double sample_hz,
-                         float fps,
+                         const TopBarMetrics& metrics,
+                         float dpi_scale,
                          bool dark_mode,
                          const std::string& status_msg);
 

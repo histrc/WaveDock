@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -13,6 +14,7 @@
 namespace wavedock {
 
 inline constexpr size_t kMaxChannels = 64;
+inline constexpr size_t kTimeSeriesBlockSize = 1024;
 
 struct ChannelMeta {
     std::string protocol_key;
@@ -41,20 +43,48 @@ struct RangeStats {
     bool valid = false;
 };
 
+struct TimeSeriesChannelBlock {
+    std::array<double, kTimeSeriesBlockSize> values{};
+    uint16_t finite_count = 0;
+    bool has_nan = false;
+    uint16_t min_off = 0;
+    uint16_t max_off = 0;
+    double min_v = 0.0;
+    double max_v = 0.0;
+    double mean_v = 0.0;
+    double scale = 0.0;
+    double sum_sq_scaled = 0.0;
+};
+
+struct TimeSeriesBlock {
+    uint16_t count = 0;
+    std::array<double, kTimeSeriesBlockSize> ts{};
+    std::vector<TimeSeriesChannelBlock> ch;
+};
+
 struct StoreSnapshot {
     std::vector<std::string> channel_names;
     std::vector<double> timestamps;
     std::vector<std::vector<double>> channels;
 };
 
+struct ExportSnapshot {
+    std::vector<std::string> channel_names;
+    size_t total_samples = 0;
+    size_t head_offset = 0;
+    std::vector<std::shared_ptr<const TimeSeriesBlock>> blocks;
+};
+
 /**
  * Chunked block-ring time-series buffer with O(1) eviction,
  * overflow-free block summaries, stable KeyValue channel identity,
- * and segment-aware Min-Max envelope decimation.
+ * copy-on-write snapshot sharing, and segment-aware Min-Max envelope decimation.
  */
 class TimeSeriesStore {
 public:
-    static constexpr size_t kBlockSize = 1024;
+    static constexpr size_t kBlockSize = kTimeSeriesBlockSize;
+    static constexpr size_t kMaxAllowedPoints = 20000000;
+    static constexpr size_t kMaxMemoryBytes = 1024ULL * 1024ULL * 1024ULL;
 
     explicit TimeSeriesStore(size_t max_points = 500000);
 
@@ -73,6 +103,7 @@ public:
 
     void set_max_points(size_t max_points);
     size_t max_points() const noexcept { return max_points_; }
+    size_t effective_max_points() const noexcept;
 
     size_t size() const noexcept { return total_samples_; }
     bool empty() const noexcept { return total_samples_ == 0; }
@@ -93,7 +124,17 @@ public:
     RangeStats compute_range_stats(size_t channel_idx, double x_min, double x_max) const;
     std::optional<double> sample_at(size_t channel_idx, double x) const;
     std::optional<size_t> nearest_index(double x) const;
+    std::optional<size_t> find_nearest_sample_in_range(size_t channel_idx,
+                                                       size_t idx_lo,
+                                                       size_t idx_hi,
+                                                       double target_x,
+                                                       double target_y,
+                                                       double x_scale_px,
+                                                       double y_scale_px) const noexcept;
     std::pair<size_t, size_t> index_range(double x_min, double x_max) const;
+
+    ChannelMeta& channel_info(size_t idx) noexcept { return meta_[idx]; }
+    const ChannelMeta& channel_info(size_t idx) const noexcept { return meta_[idx]; }
 
     ChannelMeta& channel_meta(size_t idx);
     const ChannelMeta& channel_meta(size_t idx) const;
@@ -103,29 +144,16 @@ public:
     void apply_palette(const std::array<std::array<float, 4>, 12>& palette);
 
     StoreSnapshot create_snapshot() const;
+    ExportSnapshot create_export_snapshot() const;
 
 private:
-    struct ChannelBlock {
-        std::array<double, kBlockSize> values{};
-        uint16_t finite_count = 0;
-        bool has_nan = false;
-        uint16_t min_off = 0;
-        uint16_t max_off = 0;
-        double min_v = 0.0;
-        double max_v = 0.0;
-        double mean_v = 0.0;
-        double scale = 0.0;
-        double sum_sq_scaled = 0.0;
-    };
+    using ChannelBlock = TimeSeriesChannelBlock;
+    using DataBlock = TimeSeriesBlock;
 
-    struct DataBlock {
-        uint16_t count = 0;
-        std::array<double, kBlockSize> ts{};
-        std::vector<ChannelBlock> ch;
-    };
-
-    void ensure_channels(size_t num_channels);
+    size_t effective_max_points_for(size_t ch_count) const noexcept;
+    bool ensure_channels(size_t num_channels);
     void append_row_values(double timestamp_sec, const std::vector<double>& padded_values);
+    void evict_excess(size_t limit);
     void evict_excess();
     void refresh_channel_stats(size_t ch_idx) const;
     size_t lower_bound_ts(double x) const noexcept;
@@ -134,7 +162,7 @@ private:
     size_t max_points_ = 500000;
     size_t head_offset_ = 0;
     size_t total_samples_ = 0;
-    std::deque<DataBlock> blocks_;
+    std::deque<std::shared_ptr<DataBlock>> blocks_;
     mutable std::vector<ChannelMeta> meta_;
     std::unordered_map<std::string, size_t> key_to_channel_;
     std::array<std::array<float, 4>, 12> palette_{};

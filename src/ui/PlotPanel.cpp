@@ -1,5 +1,6 @@
 #include "ui/PlotPanel.hpp"
 
+#include "core/NumberFormat.hpp"
 #include "imgui.h"
 
 #include <algorithm>
@@ -9,6 +10,65 @@
 namespace wavedock {
 
 namespace {
+
+int format_axis_plain(double value, char* buff, int size, void*) {
+    if (!buff || size <= 0) {
+        return 0;
+    }
+    return format_plain_number(value, buff, static_cast<size_t>(size), 4);
+}
+
+bool compute_visible_y_bounds(const TimeSeriesStore& store,
+                              bool has_y2,
+                              int target_y_axis,
+                              double x_min,
+                              double x_max,
+                              double& out_min,
+                              double& out_max) {
+    bool found = false;
+    double lo = 0.0;
+    double hi = 0.0;
+    auto include_val = [&](double v) {
+        if (!std::isfinite(v)) {
+            return;
+        }
+        if (!found) {
+            lo = hi = v;
+            found = true;
+        } else {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    };
+
+    const size_t n_ch = store.channel_count();
+    for (size_t i = 0; i < n_ch; ++i) {
+        const ChannelMeta& m = store.channel_info(i);
+        if (!m.visible) {
+            continue;
+        }
+        const int ax = (has_y2 && m.y_axis == 1) ? 1 : 0;
+        if (ax != target_y_axis) {
+            continue;
+        }
+        const RangeStats stats = store.compute_range_stats(i, x_min, x_max);
+        if (stats.valid) {
+            include_val(stats.min);
+            include_val(stats.max);
+        }
+        if (const auto y_left = store.sample_at(i, x_min)) {
+            include_val(*y_left);
+        }
+        if (const auto y_right = store.sample_at(i, x_max)) {
+            include_val(*y_right);
+        }
+    }
+    if (found) {
+        out_min = lo;
+        out_max = hi;
+    }
+    return found;
+}
 
 bool draw_toggle_button(const char* label, bool& state, const ImVec4& active_col) {
     const bool was_active = state;
@@ -32,6 +92,48 @@ bool draw_toggle_button(const char* label, bool& state, const ImVec4& active_col
 
 } // namespace
 
+void PlotPanel::sync_follow_window_from_view() noexcept {
+    const double cur_span = last_plot_limits_.X.Max - last_plot_limits_.X.Min;
+    if (std::isfinite(cur_span) && cur_span > 1e-6) {
+        follow_window_sec_ = std::clamp(cur_span, kMinFollowWindowSec, kMaxFollowWindowSec);
+    }
+}
+
+void PlotPanel::set_following(bool follow) noexcept {
+    if (follow) {
+        if (!follow_x_) {
+            sync_follow_window_from_view();
+        }
+        follow_x_ = true;
+        lock_x_ = false;
+        pending_manual_x_limits_ = false;
+        pending_fit_all_ = false;
+    } else {
+        follow_x_ = false;
+    }
+}
+
+void PlotPanel::set_auto_scale(bool enabled) noexcept {
+    auto_fit_y_ = enabled;
+    if (enabled) {
+        lock_y_ = false;
+    }
+}
+
+void PlotPanel::reset_view_for_new_session() noexcept {
+    follow_x_ = true;
+    auto_fit_y_ = true;
+    lock_x_ = false;
+    lock_y_ = false;
+    pending_manual_x_limits_ = false;
+    pending_fit_all_ = false;
+    cursors_initialized_ = false;
+    canvas_pan_active_ = false;
+    timeline_drag_mode_ = TimelineDragMode::None;
+    drag_start_px_to_sec_ = 0.0;
+    cursor_splitter_suppress_drag_ = false;
+}
+
 void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scale) {
     if (!ImGui::Begin("波形示波器")) {
         ImGui::End();
@@ -46,16 +148,18 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
             paused_ = !paused_;
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
-            follow_x_ = !follow_x_;
-            pending_manual_x_limits_ = false;
+        if (ImGui::IsKeyPressed(ImGuiKey_A, false) || ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
+            set_auto_scale(!auto_fit_y_);
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_A, false)) {
-            auto_fit_y_ = !auto_fit_y_;
+        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+            set_following(!follow_x_);
         }
         if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+            follow_window_sec_ = kDefaultFollowWindowSec;
             follow_x_ = true;
             auto_fit_y_ = true;
+            lock_x_ = false;
+            lock_y_ = false;
             pending_manual_x_limits_ = false;
             pending_fit_all_ = false;
         }
@@ -69,27 +173,44 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                        paused_, ImVec4(0.86f, 0.48f, 0.08f, 1.0f));
     ImGui::SameLine(0.0f, 6.0f);
 
-    if (draw_toggle_button("实时追踪 [F]", follow_x_, ImVec4(0.15f, 0.52f, 0.92f, 1.0f))) {
-        pending_manual_x_limits_ = false;
-        pending_fit_all_ = false;
+    bool auto_btn_state = auto_fit_y_;
+    if (draw_toggle_button("Auto [A]", auto_btn_state, ImVec4(0.08f, 0.62f, 0.46f, 1.0f))) {
+        set_auto_scale(auto_btn_state);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Auto [A]：仅自动缩放当前滑块/视野范围内的可见曲线，不改变 X 轴滑块范围");
     }
     ImGui::SameLine(0.0f, 6.0f);
 
-    draw_toggle_button("自动Y轴 [A]", auto_fit_y_, ImVec4(0.15f, 0.52f, 0.92f, 1.0f));
+    bool follow_btn_state = follow_x_;
+    if (draw_toggle_button("实时追踪 [F]", follow_btn_state, ImVec4(0.15f, 0.52f, 0.92f, 1.0f))) {
+        set_following(follow_btn_state);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("实时追踪 [F]：保持当前 X 轴时间窗宽度持续跟随最新数据（关闭 Auto 时同时保持手动 Y 轴范围）");
+    }
+    ImGui::SameLine(0.0f, 6.0f);
+
+    if (ImGui::Button("全览")) {
+        follow_x_ = false;
+        pending_manual_x_limits_ = false;
+        pending_fit_all_ = true;
+        set_auto_scale(true);
+        lock_x_ = false;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("将 X 轴缩放到全部历史缓存并适配幅值");
+    }
     ImGui::SameLine(0.0f, 6.0f);
 
     if (ImGui::Button("复位 [R]")) {
+        follow_window_sec_ = kDefaultFollowWindowSec;
         follow_x_ = true;
         auto_fit_y_ = true;
+        lock_x_ = false;
+        lock_y_ = false;
         pending_manual_x_limits_ = false;
         pending_fit_all_ = false;
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::Button("全览")) {
-        follow_x_ = false;
-        auto_fit_y_ = true;
-        pending_manual_x_limits_ = false;
-        pending_fit_all_ = true;
     }
 
     ImGui::SameLine(0.0f, 10.0f);
@@ -108,6 +229,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         if (clicked) {
             follow_window_sec_ = kWindowPresets[i];
             follow_x_ = true;
+            lock_x_ = false;
             pending_manual_x_limits_ = false;
             pending_fit_all_ = false;
         }
@@ -116,17 +238,26 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
 
     ImGui::SameLine(0.0f, 4.0f);
     float win_f = static_cast<float>(follow_window_sec_);
+    const char* win_fmt = (follow_window_sec_ < 1.0) ? "%.3f s" : "%.2f s";
     ImGui::SetNextItemWidth(76.0f * scale);
-    if (ImGui::DragFloat("##WindowSec", &win_f, 0.1f, 0.05f, 3600.0f, "%.2f s",
+    if (ImGui::DragFloat("##WindowSec", &win_f, 0.05f,
+                         static_cast<float>(kMinFollowWindowSec),
+                         static_cast<float>(kMaxFollowWindowSec),
+                         win_fmt,
                          ImGuiSliderFlags_Logarithmic)) {
-        follow_window_sec_ = std::clamp(static_cast<double>(win_f), 0.05, 3600.0);
+        follow_window_sec_ = std::clamp(static_cast<double>(win_f),
+                                        kMinFollowWindowSec, kMaxFollowWindowSec);
+        follow_x_ = true;
         pending_manual_x_limits_ = false;
+        pending_fit_all_ = false;
     }
 
     ImGui::SameLine(0.0f, 10.0f);
     draw_toggle_button("锁X", lock_x_, ImVec4(0.45f, 0.36f, 0.75f, 1.0f));
     ImGui::SameLine(0.0f, 4.0f);
-    draw_toggle_button("锁Y", lock_y_, ImVec4(0.45f, 0.36f, 0.75f, 1.0f));
+    if (draw_toggle_button("锁Y", lock_y_, ImVec4(0.45f, 0.36f, 0.75f, 1.0f)) && lock_y_) {
+        auto_fit_y_ = false;
+    }
 
     ImGui::SameLine(0.0f, 8.0f);
     const bool prev_cursors = show_cursors_;
@@ -150,14 +281,9 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
 
     ImGui::SameLine(0.0f, 8.0f);
     if (ImGui::Button("清空")) {
-        store.clear_data();
+        store.clear_all();
         clear_requested_ = true;
-        follow_x_ = true;
-        auto_fit_y_ = true;
-        pending_manual_x_limits_ = false;
-        pending_fit_all_ = false;
-        cursors_initialized_ = false;
-        timeline_drag_mode_ = TimelineDragMode::None;
+        reset_view_for_new_session();
     }
 
     ImGui::SameLine(0.0f, 8.0f);
@@ -165,36 +291,84 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "缩放与导航快捷键:\n"
+            "• Auto [A] / 画布双击: 仅自动缩放当前滑块/视野范围内曲线的 Y 轴，不改变 X 轴滑块位置\n"
+            "• 实时追踪 [F]: 保持当前 X 轴缩放宽度与 Y 轴范围，持续跟随最新数据\n"
+            "• 全览: 将 X 轴扩展到全部历史缓存 | R: 恢复默认 10s 实时追踪与 Auto\n"
             "• 滚轮缩放 | 鼠标悬停在 X/Y 轴刻度上滚轮可单轴独立缩放\n"
-            "• Shift + 滚轮: 仅缩放 X 轴时间窗 | Ctrl + 滚轮: 仅缩放 Y 轴幅值\n"
-            "• Alt + 滚轮: 在保持「实时追踪」的同时缩放实时窗口宽度\n"
+            "• Shift/Alt + 滚轮: 保持当前追踪与 Auto，仅缩放 X 轴时间窗 | Ctrl + 滚轮: 仅缩放 Y 轴\n"
             "• 右键框选区域放大 | 左键拖拽平移 (自动暂停追踪)\n"
             "• 移动鼠标或拖动 A/B 游标自动吸附最近采样点 (S 开关吸附)\n"
-            "• 双击画布自适应复位 | Space 暂停采集 | F 恢复追踪 | R 一键复位");
+            "• 拖动游标表格上方分隔条可调节测量窗口高度 (双击恢复默认) | Space 暂停采集");
     }
 
     bool has_y2 = false;
     const size_t n_ch = store.channel_count();
     for (size_t i = 0; i < n_ch; ++i) {
-        const ChannelMeta& m = store.channel_meta(i);
+        const ChannelMeta& m = store.channel_info(i);
         if (m.visible && m.y_axis == 1) {
             has_y2 = true;
             break;
         }
     }
 
-    // Reserve geometry for plot, timeline scrubber, and optional cursor table
+    // Reserve geometry for plot, timeline scrubber, splitter bar, and optional cursor table
     const float track_h = 20.0f * scale;
     const float timeline_gap = 4.0f * scale;
     const float timeline_total_h = track_h + timeline_gap + 2.0f * scale;
-    const float cursor_bar_h = show_cursors_ ? (88.0f * scale) : 0.0f;
+    const float splitter_h = show_cursors_ ? (8.0f * scale) : 0.0f;
+    const float min_plot_h = 120.0f * scale;
+    const float min_cursor_h = 76.0f * scale;
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float plot_w = std::max(120.0f, avail.x);
-    const float plot_h = std::max(120.0f * scale, avail.y - timeline_total_h - cursor_bar_h);
-    const ImVec2 plot_size(plot_w, plot_h);
+    const float max_cursor_h = show_cursors_
+        ? std::max(min_cursor_h, avail.y - min_plot_h - timeline_total_h - splitter_h)
+        : 0.0f;
+    float cursor_bar_h = show_cursors_
+        ? std::clamp(cursor_panel_height_ * scale, min_cursor_h, max_cursor_h)
+        : 0.0f;
+    float plot_h = std::max(min_plot_h, avail.y - timeline_total_h - splitter_h - cursor_bar_h);
 
     const ImVec2 plot_top = ImGui::GetCursorScreenPos();
-    const ImVec2 timeline_pos(plot_top.x, plot_top.y + plot_h + timeline_gap);
+    ImVec2 timeline_pos(plot_top.x, plot_top.y + plot_h + timeline_gap);
+    ImVec2 splitter_pos(plot_top.x, timeline_pos.y + track_h + 2.0f * scale);
+
+    bool cursor_splitter_hovered = false;
+    if (show_cursors_) {
+        ImGui::SetCursorScreenPos(splitter_pos);
+        ImGui::InvisibleButton("##CursorSplitter", ImVec2(plot_w, splitter_h));
+        cursor_splitter_hovered = ImGui::IsItemHovered();
+        cursor_splitter_active_ = ImGui::IsItemActive();
+        if (cursor_splitter_hovered || cursor_splitter_active_) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        }
+        if (cursor_splitter_hovered) {
+            ImGui::SetTooltip("上下拖动调节游标测量窗口高度（双击恢复默认）");
+        }
+        if (cursor_splitter_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            cursor_panel_height_ = kDefaultCursorPanelHeight;
+            cursor_bar_h = std::clamp(cursor_panel_height_ * scale, min_cursor_h, max_cursor_h);
+            cursor_splitter_suppress_drag_ = true;
+        } else if (ImGui::IsItemActivated()) {
+            cursor_splitter_suppress_drag_ = false;
+            cursor_splitter_drag_start_y_ = io.MousePos.y;
+            cursor_splitter_drag_start_h_ = cursor_bar_h;
+        }
+        if (cursor_splitter_active_ && !cursor_splitter_suppress_drag_) {
+            const float dy = io.MousePos.y - cursor_splitter_drag_start_y_;
+            cursor_bar_h = std::clamp(cursor_splitter_drag_start_h_ - dy, min_cursor_h, max_cursor_h);
+            cursor_panel_height_ = cursor_bar_h / std::max(0.5f, scale);
+        }
+        if (!cursor_splitter_active_) {
+            cursor_splitter_suppress_drag_ = false;
+        }
+        plot_h = std::max(min_plot_h, avail.y - timeline_total_h - splitter_h - cursor_bar_h);
+        timeline_pos.y = plot_top.y + plot_h + timeline_gap;
+        splitter_pos.y = timeline_pos.y + track_h + 2.0f * scale;
+    } else {
+        cursor_splitter_active_ = false;
+    }
+
+    const ImVec2 plot_size(plot_w, plot_h);
 
     // 1. Process timeline input BEFORE BeginPlot so curve & slider stay in the exact same frame
     ImGui::SetCursorScreenPos(timeline_pos);
@@ -202,14 +376,15 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
 
     // 2. Evaluate plot hover geometry against current mouse position BEFORE BeginPlot
     const bool win_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-    const bool mouse_in_canvas = has_canvas_rect_ && win_hovered &&
+    const bool allow_plot_hit = win_hovered && !cursor_splitter_active_;
+    const bool mouse_in_canvas = has_canvas_rect_ && allow_plot_hit &&
                                  ImGui::IsMouseHoveringRect(last_canvas_min_, last_canvas_max_, false);
-    const bool mouse_in_x_axis = has_canvas_rect_ && win_hovered &&
+    const bool mouse_in_x_axis = has_canvas_rect_ && allow_plot_hit &&
                                  io.MousePos.x >= last_canvas_min_.x &&
                                  io.MousePos.x <= last_canvas_max_.x &&
                                  io.MousePos.y > last_canvas_max_.y &&
                                  io.MousePos.y <= last_frame_max_.y;
-    const bool mouse_in_y_axis = has_canvas_rect_ && win_hovered &&
+    const bool mouse_in_y_axis = has_canvas_rect_ && allow_plot_hit &&
                                  io.MousePos.y >= last_canvas_min_.y &&
                                  io.MousePos.y <= last_canvas_max_.y &&
                                  ((io.MousePos.x >= last_frame_min_.x && io.MousePos.x < last_canvas_min_.x) ||
@@ -218,19 +393,76 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
     const bool wheel_moved = (std::abs(io.MouseWheel) > 0.0f);
     const bool left_dragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f);
     const bool right_dragging = ImGui::IsMouseDragging(ImGuiMouseButton_Right, 1.0f);
+    bool wheel_handled_x_before_plot = false;
+
+    const bool auto_pan_allowed = auto_fit_y_ && !lock_y_ && !lock_x_ &&
+                                  !was_cursor_held_ && !timeline_active_ &&
+                                  !cursor_splitter_active_ && !(io.KeyCtrl && !io.KeyShift);
+    const bool left_double_click = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    if (!auto_pan_allowed || !ImGui::IsMouseDown(ImGuiMouseButton_Left) || left_double_click) {
+        canvas_pan_active_ = false;
+    } else if (mouse_in_canvas && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const double x_min = last_plot_limits_.X.Min;
+        const double x_max = last_plot_limits_.X.Max;
+        const double canvas_w = last_canvas_max_.x - last_canvas_min_.x;
+        if (x_max > x_min && canvas_w > 0.0) {
+            const auto hits_cursor = [&](double value) {
+                const double screen_x = last_canvas_min_.x + (value - x_min) / (x_max - x_min) * canvas_w;
+                return std::abs(io.MousePos.x - screen_x) <= 10.0f * scale;
+            };
+            if (!show_cursors_ || !cursors_initialized_ ||
+                (!hits_cursor(cursor_a_) && !hits_cursor(cursor_b_))) {
+                canvas_pan_active_ = true;
+                canvas_pan_start_mouse_x_ = io.MousePos.x;
+                canvas_pan_start_x_min_ = x_min;
+                canvas_pan_start_x_max_ = x_max;
+            }
+        }
+    }
+
+    const bool canvas_pan_precommitted = canvas_pan_active_ && left_dragging && ImGui::IsMousePosValid();
+    if (canvas_pan_precommitted) {
+        const double canvas_w = std::max(1.0f, last_canvas_max_.x - last_canvas_min_.x);
+        const double span = canvas_pan_start_x_max_ - canvas_pan_start_x_min_;
+        const double shift = (canvas_pan_start_mouse_x_ - io.MousePos.x) * (span / canvas_w);
+        manual_x_min_ = canvas_pan_start_x_min_ + shift;
+        manual_x_max_ = canvas_pan_start_x_max_ + shift;
+        pending_manual_x_limits_ = true;
+        follow_x_ = false;
+    }
 
     if (mouse_in_canvas && !was_cursor_held_ && !timeline_active_) {
-        if (follow_x_) {
-            if (left_dragging || right_dragging) {
-                follow_x_ = false;
-            } else if (wheel_moved) {
-                if (io.KeyAlt) {
-                    follow_window_sec_ = std::clamp(
-                        follow_window_sec_ * std::pow(0.85, static_cast<double>(io.MouseWheel)),
-                        0.05, 3600.0);
-                } else if (!io.KeyCtrl) {
+        if (!lock_x_) {
+            if (follow_x_) {
+                if (left_dragging || right_dragging) {
                     follow_x_ = false;
+                } else if (wheel_moved) {
+                    if (io.KeyAlt || (io.KeyShift && !io.KeyCtrl)) {
+                        follow_window_sec_ = std::clamp(
+                            follow_window_sec_ * std::pow(0.85, static_cast<double>(io.MouseWheel)),
+                            kMinFollowWindowSec, kMaxFollowWindowSec);
+                        wheel_handled_x_before_plot = true;
+                    } else if (!io.KeyCtrl) {
+                        follow_x_ = false;
+                    }
                 }
+            } else if (!canvas_pan_precommitted && wheel_moved &&
+                       (io.KeyAlt || (io.KeyShift && !io.KeyCtrl))) {
+                const double x0 = pending_manual_x_limits_ ? manual_x_min_ : last_plot_limits_.X.Min;
+                const double x1 = pending_manual_x_limits_ ? manual_x_max_ : last_plot_limits_.X.Max;
+                const double cur_span = std::max(kMinFollowWindowSec, x1 - x0);
+                const double next_span = std::clamp(
+                    cur_span * std::pow(0.85, static_cast<double>(io.MouseWheel)),
+                    kMinFollowWindowSec, kMaxFollowWindowSec);
+                const float canvas_w = std::max(1.0f, last_canvas_max_.x - last_canvas_min_.x);
+                const double u = std::clamp(
+                    static_cast<double>(io.MousePos.x - last_canvas_min_.x) / static_cast<double>(canvas_w),
+                    0.0, 1.0);
+                const double anchor_x = x0 + u * cur_span;
+                manual_x_min_ = anchor_x - u * next_span;
+                manual_x_max_ = manual_x_min_ + next_span;
+                pending_manual_x_limits_ = true;
+                wheel_handled_x_before_plot = true;
             }
         }
         if (auto_fit_y_) {
@@ -240,29 +472,26 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         }
     }
 
-    if (mouse_in_x_axis && !timeline_active_) {
+    if (mouse_in_x_axis && !timeline_active_ && !lock_x_) {
         if (follow_x_ && wheel_moved) {
             follow_window_sec_ = std::clamp(
                 follow_window_sec_ * std::pow(0.85, static_cast<double>(io.MouseWheel)),
-                0.05, 3600.0);
+                kMinFollowWindowSec, kMaxFollowWindowSec);
+            wheel_handled_x_before_plot = true;
         } else if (follow_x_ && (left_dragging || right_dragging)) {
             follow_x_ = false;
         }
     }
 
-    if (mouse_in_y_axis && auto_fit_y_ && (wheel_moved || left_dragging || right_dragging)) {
+    if (mouse_in_y_axis && (wheel_moved || left_dragging || right_dragging)) {
         auto_fit_y_ = false;
     }
 
-    if ((mouse_in_canvas || mouse_in_x_axis || mouse_in_y_axis) &&
-        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        auto_fit_y_ = true;
+    if ((mouse_in_canvas || mouse_in_x_axis || mouse_in_y_axis) && left_double_click) {
         if (mouse_in_x_axis) {
-            follow_x_ = true;
-            pending_manual_x_limits_ = false;
-        } else if (!follow_x_ && mouse_in_canvas) {
-            pending_fit_all_ = true;
-            pending_manual_x_limits_ = false;
+            set_following(true);
+        } else {
+            set_auto_scale(true);
         }
     }
 
@@ -270,7 +499,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
     ImPlotAxisFlags y1_flags = ImPlotAxisFlags_None;
     ImPlotAxisFlags y2_flags = ImPlotAxisFlags_Opposite;
 
-    if (lock_x_) {
+    if (lock_x_ || wheel_handled_x_before_plot || canvas_pan_precommitted) {
         x_flags |= ImPlotAxisFlags_Lock;
     }
     if (lock_y_) {
@@ -278,21 +507,13 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         y2_flags |= ImPlotAxisFlags_Lock;
     }
     if (mouse_in_canvas) {
-        if (follow_x_ && io.KeyAlt) {
-            // Alt+Wheel in follow mode modifies live window width without zooming Y
-            y1_flags |= ImPlotAxisFlags_Lock;
-            y2_flags |= ImPlotAxisFlags_Lock;
-        } else if (io.KeyShift && !io.KeyCtrl) {
+        if ((follow_x_ && io.KeyAlt) || (io.KeyShift && !io.KeyCtrl)) {
+            // Alt+Wheel / Shift+Wheel modifies X window without zooming Y
             y1_flags |= ImPlotAxisFlags_Lock;
             y2_flags |= ImPlotAxisFlags_Lock;
         } else if (io.KeyCtrl && !io.KeyShift) {
             x_flags |= ImPlotAxisFlags_Lock;
         }
-    }
-
-    if (auto_fit_y_) {
-        y1_flags |= ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_RangeFit;
-        y2_flags |= ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_RangeFit;
     }
 
     // 3. Render ImPlot canvas at plot_top
@@ -306,22 +527,32 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
     const ImPlotFlags plot_flags = snap_to_points_ ? ImPlotFlags_None : ImPlotFlags_Crosshairs;
     if (ImPlot::BeginPlot("##Oscilloscope", plot_size, plot_flags)) {
         ImPlot::SetupAxis(ImAxis_X1, "时间 (s)", x_flags);
+        ImPlot::SetupAxisFormat(ImAxis_X1, format_axis_plain);
         ImPlot::SetupAxis(ImAxis_Y1, "幅值 (Y1)", y1_flags);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, format_axis_plain);
         if (has_y2) {
             ImPlot::SetupAxis(ImAxis_Y2, "幅值 (Y2)", y2_flags);
+            ImPlot::SetupAxisFormat(ImAxis_Y2, format_axis_plain);
         }
         ImPlot::SetupLegend(ImPlotLocation_NorthWest,
                             ImPlotLegendFlags_Horizontal | ImPlotLegendFlags_NoButtons);
 
         const auto [t_first, t_last] = store.time_bounds();
+        double cur_x_min = last_plot_limits_.X.Min;
+        double cur_x_max = last_plot_limits_.X.Max;
+
         if (pending_manual_x_limits_) {
             pending_manual_x_limits_ = false;
-            ImPlot::SetupAxisLimits(ImAxis_X1, manual_x_min_, manual_x_max_, ImPlotCond_Always);
+            cur_x_min = manual_x_min_;
+            cur_x_max = manual_x_max_;
+            ImPlot::SetupAxisLimits(ImAxis_X1, cur_x_min, cur_x_max, ImPlotCond_Always);
         } else if (pending_fit_all_) {
             pending_fit_all_ = false;
             if (!store.empty()) {
                 const double span = std::max(0.05, t_last - t_first);
-                ImPlot::SetupAxisLimits(ImAxis_X1, t_first, t_first + span, ImPlotCond_Always);
+                cur_x_min = t_first;
+                cur_x_max = t_first + span;
+                ImPlot::SetupAxisLimits(ImAxis_X1, cur_x_min, cur_x_max, ImPlotCond_Always);
             }
         } else if (follow_x_) {
             double x_min = 0.0;
@@ -335,17 +566,44 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                     x_max = t_first + follow_window_sec_;
                 }
             }
-            ImPlot::SetupAxisLimits(ImAxis_X1, x_min, x_max, ImPlotCond_Always);
+            cur_x_min = x_min;
+            cur_x_max = x_max;
+            ImPlot::SetupAxisLimits(ImAxis_X1, cur_x_min, cur_x_max, ImPlotCond_Always);
         } else {
             ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, follow_window_sec_, ImPlotCond_Once);
         }
 
-        ImPlot::SetupAxisLimits(ImAxis_Y1, -2.0, 2.0, ImPlotCond_Once);
-        if (has_y2) {
-            ImPlot::SetupAxisLimits(ImAxis_Y2, -2.0, 2.0, ImPlotCond_Once);
+        if (auto_fit_y_ && !lock_y_) {
+            double y1_min = 0.0;
+            double y1_max = 0.0;
+            if (compute_visible_y_bounds(store, has_y2, 0, cur_x_min, cur_x_max, y1_min, y1_max)) {
+                const auto [lo, hi] = compute_safe_auto_y_limits(y1_min, y1_max);
+                ImPlot::SetupAxisLimits(ImAxis_Y1, lo, hi, ImPlotCond_Always);
+            } else {
+                ImPlot::SetupAxisLimits(ImAxis_Y1, -2.0, 2.0, ImPlotCond_Once);
+            }
+
+            if (has_y2) {
+                double y2_min = 0.0;
+                double y2_max = 0.0;
+                if (compute_visible_y_bounds(store, has_y2, 1, cur_x_min, cur_x_max, y2_min, y2_max)) {
+                    const auto [lo, hi] = compute_safe_auto_y_limits(y2_min, y2_max);
+                    ImPlot::SetupAxisLimits(ImAxis_Y2, lo, hi, ImPlotCond_Always);
+                } else {
+                    ImPlot::SetupAxisLimits(ImAxis_Y2, -2.0, 2.0, ImPlotCond_Once);
+                }
+            }
+        } else {
+            ImPlot::SetupAxisLimits(ImAxis_Y1, -2.0, 2.0, ImPlotCond_Once);
+            if (has_y2) {
+                ImPlot::SetupAxisLimits(ImAxis_Y2, -2.0, 2.0, ImPlotCond_Once);
+            }
         }
 
         last_plot_limits_ = ImPlot::GetPlotLimits(ImAxis_X1, ImAxis_Y1);
+        if (!follow_x_) {
+            sync_follow_window_from_view();
+        }
         const ImVec2 canvas_pos = ImPlot::GetPlotPos();
         const ImVec2 canvas_sz = ImPlot::GetPlotSize();
         has_canvas_rect_ = true;
@@ -357,7 +615,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         const int pixel_width = std::max(256, static_cast<int>(canvas_sz.x));
 
         for (size_t i = 0; i < n_ch; ++i) {
-            const ChannelMeta& m = store.channel_meta(i);
+            const ChannelMeta& m = store.channel_info(i);
             if (!m.visible) {
                 continue;
             }
@@ -457,11 +715,14 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                 if (!std::isfinite(y)) {
                     return;
                 }
-                const ImAxis y_ax = (has_y2 && store.channel_meta(ch).y_axis == 1) ? ImAxis_Y2 : ImAxis_Y1;
+                const ImAxis y_ax = (has_y2 && store.channel_info(ch).y_axis == 1) ? ImAxis_Y2 : ImAxis_Y1;
                 const ImVec2 pt_px = ImPlot::PlotToPixels(store.timestamp_at(idx), y, ImAxis_X1, y_ax);
                 const float dx = pt_px.x - mouse_px.x;
                 const float dy = pt_px.y - mouse_px.y;
                 const float d2 = dx * dx + dy * dy;
+                if (!std::isfinite(d2)) {
+                    return;
+                }
                 if (!has_hover_snap || d2 < best_dist2) {
                     has_hover_snap = true;
                     best_dist2 = d2;
@@ -471,56 +732,34 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                 }
             };
 
+            const double px_per_x = static_cast<double>(canvas_sz.x) /
+                                    std::max(1e-12, last_plot_limits_.X.Max - last_plot_limits_.X.Min);
+            const auto y_pixel_scale = [&](const ImPlotRange& range) {
+                const double half_y = range.Max * 0.5 - range.Min * 0.5;
+                return std::isfinite(half_y) && half_y > 0.0
+                    ? (static_cast<double>(canvas_sz.y) * 0.5) / std::max(5e-13, half_y)
+                    : 0.0;
+            };
+            const double px_per_y1 = y_pixel_scale(last_plot_limits_.Y);
+            const double px_per_y2 = has_y2
+                ? y_pixel_scale(ImPlot::GetPlotLimits(ImAxis_X1, ImAxis_Y2).Y)
+                : px_per_y1;
+
             for (size_t i = 0; i < n_ch; ++i) {
-                if (!store.channel_meta(i).visible) {
+                const ChannelMeta& ch_m = store.channel_info(i);
+                if (!ch_m.visible) {
                     continue;
                 }
                 if (nearest_opt) {
                     test_candidate(i, *nearest_opt);
                 }
                 if (idx_hi > idx_lo) {
-                    const size_t cnt = idx_hi - idx_lo;
-                    if (cnt <= 256) {
-                        for (size_t k = idx_lo; k < idx_hi; ++k) {
-                            test_candidate(i, k);
-                        }
-                    } else {
-                        constexpr size_t kBuckets = 64;
-                        for (size_t b = 0; b < kBuckets; ++b) {
-                            const size_t b0 = idx_lo + (b * cnt) / kBuckets;
-                            const size_t b1 = idx_lo + ((b + 1) * cnt) / kBuckets;
-                            bool found = false;
-                            size_t min_k = b0;
-                            size_t max_k = b0;
-                            double min_v = 0.0;
-                            double max_v = 0.0;
-                            for (size_t k = b0; k < b1; ++k) {
-                                const double v = store.value_at(i, k);
-                                if (!std::isfinite(v)) {
-                                    continue;
-                                }
-                                if (!found) {
-                                    found = true;
-                                    min_k = max_k = k;
-                                    min_v = max_v = v;
-                                } else {
-                                    if (v < min_v) {
-                                        min_v = v;
-                                        min_k = k;
-                                    }
-                                    if (v > max_v) {
-                                        max_v = v;
-                                        max_k = k;
-                                    }
-                                }
-                            }
-                            if (found) {
-                                test_candidate(i, min_k);
-                                if (max_k != min_k) {
-                                    test_candidate(i, max_k);
-                                }
-                            }
-                        }
+                    const ImAxis y_ax = (has_y2 && ch_m.y_axis == 1) ? ImAxis_Y2 : ImAxis_Y1;
+                    const ImPlotPoint mouse_plot = ImPlot::GetPlotMousePos(ImAxis_X1, y_ax);
+                    const double y_scale = (y_ax == ImAxis_Y2) ? px_per_y2 : px_per_y1;
+                    if (const auto cand = store.find_nearest_sample_in_range(
+                            i, idx_lo, idx_hi, mouse_plot.x, mouse_plot.y, px_per_x, y_scale)) {
+                        test_candidate(i, *cand);
                     }
                 }
             }
@@ -543,7 +782,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                     if (i == snap_ch) {
                         continue;
                     }
-                    const ChannelMeta& m = store.channel_meta(i);
+                    const ChannelMeta& m = store.channel_info(i);
                     if (!m.visible) {
                         continue;
                     }
@@ -559,7 +798,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                     dl->AddCircle(pt, 4.0f * scale, ring_col, 0, 1.1f);
                 }
 
-                const ChannelMeta& pm = store.channel_meta(snap_ch);
+                const ChannelMeta& pm = store.channel_info(snap_ch);
                 const ImU32 halo_col = ImGui::ColorConvertFloat4ToU32(
                     ImVec4(pm.color[0], pm.color[1], pm.color[2], 0.35f));
                 const ImU32 core_col = ImGui::ColorConvertFloat4ToU32(
@@ -585,7 +824,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         ImGui::Text("t = %.5f s  (#%zu)", store.timestamp_at(snap_idx), snap_idx);
         ImGui::Separator();
         for (size_t i = 0; i < n_ch; ++i) {
-            const ChannelMeta& m = store.channel_meta(i);
+            const ChannelMeta& m = store.channel_info(i);
             if (!m.visible) {
                 continue;
             }
@@ -594,10 +833,12 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                 continue;
             }
             const ImVec4 col(m.color[0], m.color[1], m.color[2], 1.0f);
+            char val_buf[64];
+            format_plain_number(y, val_buf, sizeof(val_buf), 6);
             if (i == snap_ch) {
-                ImGui::TextColored(col, "> %s: %.6g", m.name.c_str(), y);
+                ImGui::TextColored(col, "> %s: %s", m.name.c_str(), val_buf);
             } else {
-                ImGui::TextColored(col, "  %s: %.6g", m.name.c_str(), y);
+                ImGui::TextColored(col, "  %s: %s", m.name.c_str(), val_buf);
             }
         }
         if (mono_font) {
@@ -609,37 +850,62 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
     // 4. Draw timeline thumb visuals synchronized with current frame's last_plot_limits_
     draw_timeline_visuals(store, timeline_pos, plot_w, track_h, scale);
 
-    // Advance cursor cleanly below the timeline bar so parent bounds stay valid
-    ImGui::SetCursorScreenPos(ImVec2(plot_top.x, timeline_pos.y + track_h + 2.0f * scale));
     if (show_cursors_) {
-        if (ImGui::BeginChild("##CursorReadout", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cy = splitter_pos.y + splitter_h * 0.5f;
+        const ImU32 line_col = (cursor_splitter_hovered || cursor_splitter_active_)
+            ? IM_COL32(59, 130, 246, 220)
+            : ImGui::GetColorU32(ImGuiCol_Separator);
+        const ImU32 pill_col = (cursor_splitter_hovered || cursor_splitter_active_)
+            ? IM_COL32(96, 165, 250, 245)
+            : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        dl->AddLine(ImVec2(splitter_pos.x, cy), ImVec2(splitter_pos.x + plot_w, cy), line_col, 1.0f);
+        const float pill_w = std::min(plot_w * 0.4f, 40.0f * scale);
+        const float pill_h = 3.0f * scale;
+        const float pill_x0 = splitter_pos.x + (plot_w - pill_w) * 0.5f;
+        dl->AddRectFilled(
+            ImVec2(pill_x0, cy - pill_h * 0.5f),
+            ImVec2(pill_x0 + pill_w, cy + pill_h * 0.5f),
+            pill_col,
+            pill_h * 0.5f);
+
+        ImGui::SetCursorScreenPos(ImVec2(plot_top.x, splitter_pos.y + splitter_h));
+        if (ImGui::BeginChild("##CursorReadout", ImVec2(plot_w, cursor_bar_h), ImGuiChildFlags_Borders)) {
             if (mono_font) {
                 ImGui::PushFont(mono_font);
             }
             const double dt = cursor_b_ - cursor_a_;
             const double abs_dt = std::abs(dt);
             const double freq = (abs_dt > 1e-9) ? (1.0 / abs_dt) : 0.0;
+            char freq_buf[64];
+            format_plain_number(freq, freq_buf, sizeof(freq_buf), 2);
             ImGui::TextColored(ImVec4(0.13f, 0.83f, 0.93f, 1.0f), "A=%.4fs", cursor_a_);
             ImGui::SameLine(0.0f, 14.0f);
             ImGui::TextColored(ImVec4(0.98f, 0.75f, 0.14f, 1.0f), "B=%.4fs", cursor_b_);
             ImGui::SameLine(0.0f, 14.0f);
-            ImGui::Text("Δt=%.4fs  |  Freq=%.2f Hz", dt, freq);
+            ImGui::Text("Δt=%.4fs  |  Freq=%s Hz", dt, freq_buf);
 
             const double r_min = std::min(cursor_a_, cursor_b_);
             const double r_max = std::max(cursor_a_, cursor_b_);
 
-            if (ImGui::BeginTable("##CursorChTable", 6,
-                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("通道");
-                ImGui::TableSetupColumn("Y(A)");
-                ImGui::TableSetupColumn("Y(B)");
-                ImGui::TableSetupColumn("ΔY");
-                ImGui::TableSetupColumn("区间 Min / Max");
-                ImGui::TableSetupColumn("区间 RMS");
+            const ImGuiTableFlags table_flags =
+                ImGuiTableFlags_RowBg |
+                ImGuiTableFlags_ScrollY |
+                ImGuiTableFlags_Resizable |
+                ImGuiTableFlags_BordersInnerV |
+                ImGuiTableFlags_SizingStretchProp;
+            if (ImGui::BeginTable("##CursorChTable", 6, table_flags)) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("通道", ImGuiTableColumnFlags_None, 0.9f);
+                ImGui::TableSetupColumn("Y(A)", ImGuiTableColumnFlags_None, 1.0f);
+                ImGui::TableSetupColumn("Y(B)", ImGuiTableColumnFlags_None, 1.0f);
+                ImGui::TableSetupColumn("ΔY", ImGuiTableColumnFlags_None, 1.0f);
+                ImGui::TableSetupColumn("区间 Min / Max", ImGuiTableColumnFlags_None, 1.8f);
+                ImGui::TableSetupColumn("区间 RMS", ImGuiTableColumnFlags_None, 1.0f);
                 ImGui::TableHeadersRow();
 
                 for (size_t i = 0; i < n_ch; ++i) {
-                    const ChannelMeta& m = store.channel_meta(i);
+                    const ChannelMeta& m = store.channel_info(i);
                     if (!m.visible) {
                         continue;
                     }
@@ -652,24 +918,48 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
                     ImGui::TextColored(ImVec4(m.color[0], m.color[1], m.color[2], 1.0f), "%s", m.name.c_str());
 
                     ImGui::TableSetColumnIndex(1);
-                    if (ya) ImGui::Text("%.4g", *ya); else ImGui::TextDisabled("---");
+                    if (ya) {
+                        char buf[64];
+                        format_plain_number(*ya, buf, sizeof(buf), 4);
+                        ImGui::TextUnformatted(buf);
+                    } else {
+                        ImGui::TextDisabled("---");
+                    }
 
                     ImGui::TableSetColumnIndex(2);
-                    if (yb) ImGui::Text("%.4g", *yb); else ImGui::TextDisabled("---");
+                    if (yb) {
+                        char buf[64];
+                        format_plain_number(*yb, buf, sizeof(buf), 4);
+                        ImGui::TextUnformatted(buf);
+                    } else {
+                        ImGui::TextDisabled("---");
+                    }
 
                     ImGui::TableSetColumnIndex(3);
-                    if (ya && yb) ImGui::Text("%.4g", *yb - *ya); else ImGui::TextDisabled("---");
+                    if (ya && yb) {
+                        char buf[64];
+                        format_plain_number(*yb - *ya, buf, sizeof(buf), 4);
+                        ImGui::TextUnformatted(buf);
+                    } else {
+                        ImGui::TextDisabled("---");
+                    }
 
                     ImGui::TableSetColumnIndex(4);
                     if (stats.valid) {
-                        ImGui::Text("%.4g / %.4g", stats.min, stats.max);
+                        char min_buf[64];
+                        char max_buf[64];
+                        format_plain_number(stats.min, min_buf, sizeof(min_buf), 4);
+                        format_plain_number(stats.max, max_buf, sizeof(max_buf), 4);
+                        ImGui::Text("%s / %s", min_buf, max_buf);
                     } else {
                         ImGui::TextDisabled("---");
                     }
 
                     ImGui::TableSetColumnIndex(5);
                     if (stats.valid) {
-                        ImGui::Text("%.4g", stats.rms);
+                        char rms_buf[64];
+                        format_plain_number(stats.rms, rms_buf, sizeof(rms_buf), 4);
+                        ImGui::TextUnformatted(rms_buf);
                     } else {
                         ImGui::TextDisabled("---");
                     }
@@ -683,6 +973,7 @@ void PlotPanel::render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scal
         }
         ImGui::EndChild();
     } else {
+        ImGui::SetCursorScreenPos(ImVec2(plot_top.x, timeline_pos.y + track_h + 2.0f * scale));
         ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
 
@@ -706,6 +997,14 @@ void PlotPanel::handle_timeline_input(const TimeSeriesStore& store,
     const auto [t_first, t_last] = store.time_bounds();
     if (store.empty() || t_last <= t_first + 1e-9) {
         timeline_drag_mode_ = TimelineDragMode::None;
+        return;
+    }
+
+    if (lock_x_) {
+        timeline_drag_mode_ = TimelineDragMode::None;
+        if (timeline_hovered_) {
+            ImGui::SetTooltip("X 轴已锁定（解锁「锁X」后可拖动或跳转时间轴）");
+        }
         return;
     }
 
@@ -749,14 +1048,14 @@ void PlotPanel::handle_timeline_input(const TimeSeriesStore& store,
     }
 
     if (timeline_hovered_ && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        follow_x_ = true;
-        pending_manual_x_limits_ = false;
+        set_following(true);
         timeline_drag_mode_ = TimelineDragMode::None;
         return;
     }
 
     if (activated) {
         drag_start_mouse_x_ = static_cast<double>(mouse_x);
+        drag_start_px_to_sec_ = total_span / std::max(1.0, static_cast<double>(bar_w));
         const double max_start = std::max(t_first, t_last - eff_min_span);
         double clamped_min = std::clamp(cur_x_min, t_first, max_start);
         double clamped_max = std::clamp(cur_x_max, std::min(t_last, clamped_min + eff_min_span), t_last);
@@ -791,8 +1090,10 @@ void PlotPanel::handle_timeline_input(const TimeSeriesStore& store,
 
     if (timeline_active_ && timeline_drag_mode_ != TimelineDragMode::None &&
         ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.5f)) {
-        const double delta_t = (static_cast<double>(mouse_x) - drag_start_mouse_x_) /
-                               std::max(1.0, static_cast<double>(bar_w)) * total_span;
+        const double scale_px_to_sec = (drag_start_px_to_sec_ > 0.0)
+            ? drag_start_px_to_sec_
+            : (total_span / std::max(1.0, static_cast<double>(bar_w)));
+        const double delta_t = (static_cast<double>(mouse_x) - drag_start_mouse_x_) * scale_px_to_sec;
 
         if (timeline_drag_mode_ == TimelineDragMode::Pan) {
             const double span = std::clamp(drag_start_x_max_ - drag_start_x_min_, eff_min_span, total_span);
@@ -810,7 +1111,8 @@ void PlotPanel::handle_timeline_input(const TimeSeriesStore& store,
             const double new_min = std::clamp(drag_start_x_min_ + delta_t, std::min(t_first, hi), hi);
             manual_x_min_ = new_min;
             manual_x_max_ = anchor_max;
-            follow_window_sec_ = std::clamp(manual_x_max_ - manual_x_min_, 0.05, 3600.0);
+            follow_window_sec_ = std::clamp(manual_x_max_ - manual_x_min_,
+                                            kMinFollowWindowSec, kMaxFollowWindowSec);
         } else if (timeline_drag_mode_ == TimelineDragMode::ResizeRight) {
             if (drag_start_x_min_ > t_last - eff_min_span) {
                 timeline_drag_mode_ = TimelineDragMode::None;
@@ -821,7 +1123,8 @@ void PlotPanel::handle_timeline_input(const TimeSeriesStore& store,
             const double new_max = std::clamp(drag_start_x_max_ + delta_t, lo, std::max(lo, t_last));
             manual_x_min_ = anchor_min;
             manual_x_max_ = new_max;
-            follow_window_sec_ = std::clamp(manual_x_max_ - manual_x_min_, 0.05, 3600.0);
+            follow_window_sec_ = std::clamp(manual_x_max_ - manual_x_min_,
+                                            kMinFollowWindowSec, kMaxFollowWindowSec);
         }
         follow_x_ = false;
         pending_manual_x_limits_ = true;

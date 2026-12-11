@@ -4,6 +4,8 @@
 
 #include <windows.h>
 
+#include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,12 +22,16 @@ public:
     ChannelPanel(const ChannelPanel&) = delete;
     ChannelPanel& operator=(const ChannelPanel&) = delete;
 
-    void render(TimeSeriesStore& store, ImFont* mono_font, HWND owner_hwnd);
+    void render(TimeSeriesStore& store,
+                ImFont* mono_font,
+                HWND owner_hwnd,
+                const std::function<void()>& modal_tick_cb = {});
 
 private:
     int editing_channel_ = -1;
     char edit_name_buf_[64]{};
     int buffer_preset_idx_ = 1; // 500k
+    std::chrono::steady_clock::time_point last_stats_refresh_{};
 
     std::thread export_thread_;
     std::mutex export_mutex_;

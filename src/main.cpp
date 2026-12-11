@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
@@ -24,6 +25,7 @@ ID3D11Device* g_pd3dDevice = nullptr;
 ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 IDXGISwapChain* g_pSwapChain = nullptr;
 bool g_SwapChainOccluded = false;
+bool g_Dx11BackendInitialized = false;
 UINT g_ResizeWidth = 0;
 UINT g_ResizeHeight = 0;
 float g_PendingDpiScale = 0.0f;
@@ -58,7 +60,7 @@ bool CreateRenderTarget() {
     return true;
 }
 
-bool CreateDeviceD3D(HWND hWnd) {
+bool CreateDeviceD3D(HWND hWnd, bool smoke_test) {
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
     sd.BufferDesc.Width = 0;
@@ -72,7 +74,8 @@ bool CreateDeviceD3D(HWND hWnd) {
     sd.SampleDesc.Count = 1;
     sd.SampleDesc.Quality = 0;
     sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    // The smoke run can submit frames on an unattended desktop with a flip-model chain.
+    sd.SwapEffect = smoke_test ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
 
     const D3D_FEATURE_LEVEL feature_levels[] = {
         D3D_FEATURE_LEVEL_11_0,
@@ -115,10 +118,17 @@ void CleanupDeviceD3D() {
     }
 }
 
-bool RecreateDeviceD3D(HWND hWnd) {
-    ImGui_ImplDX11_Shutdown();
+void ShutdownDx11Backend() {
+    if (g_Dx11BackendInitialized) {
+        ImGui_ImplDX11_Shutdown();
+        g_Dx11BackendInitialized = false;
+    }
+}
+
+bool RecreateDeviceD3D(HWND hWnd, bool smoke_test) {
+    ShutdownDx11Backend();
     CleanupDeviceD3D();
-    if (!CreateDeviceD3D(hWnd)) {
+    if (!CreateDeviceD3D(hWnd, smoke_test)) {
         CleanupDeviceD3D();
         return false;
     }
@@ -126,6 +136,7 @@ bool RecreateDeviceD3D(HWND hWnd) {
         CleanupDeviceD3D();
         return false;
     }
+    g_Dx11BackendInitialized = true;
     return true;
 }
 
@@ -232,7 +243,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!CreateDeviceD3D(hwnd)) {
+    if (!CreateDeviceD3D(hwnd, smoke_test)) {
         CleanupDeviceD3D();
         DestroyWindow(hwnd);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
@@ -240,7 +251,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ShowWindow(hwnd, smoke_test ? SW_HIDE : SW_SHOWDEFAULT);
+    ShowWindow(hwnd, smoke_test ? SW_SHOWNOACTIVATE : SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
     IMGUI_CHECKVERSION();
@@ -257,7 +268,18 @@ int main(int argc, char** argv) {
     wavedock::apply_theme(true, hwnd, current_dpi);
 
     ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    if (ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext)) {
+        g_Dx11BackendInitialized = true;
+    } else {
+        ImGui_ImplWin32_Shutdown();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+        CleanupDeviceD3D();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (com_initialized) CoUninitialize();
+        return 1;
+    }
 
     int exit_code = 0;
 
@@ -269,7 +291,10 @@ int main(int argc, char** argv) {
 
         const float clear_col[4] = {0.06f, 0.07f, 0.09f, 1.00f};
         bool done = false;
-        int smoke_frames = 0;
+        int smoke_rendered_frames = 0;
+        int smoke_occluded_ticks = 0;
+        bool smoke_resized = false;
+        bool smoke_dpi_rebuilt = false;
 
         while (!done) {
             MSG msg;
@@ -284,20 +309,26 @@ int main(int argc, char** argv) {
                 break;
             }
 
-            if (g_SwapChainOccluded &&
-                g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
-                Sleep(10);
-                continue;
-            }
-            g_SwapChainOccluded = false;
-
-            if (smoke_test) {
-                if (smoke_frames == 5) {
-                    g_ResizeWidth = 1280;
-                    g_ResizeHeight = 720;
-                } else if (smoke_frames == 7) {
-                    g_PendingDpiScale = 1.25f;
+            if (g_SwapChainOccluded) {
+                if (g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+                    app.tick();
+                    if (smoke_test && ++smoke_occluded_ticks > 200) {
+                        break;
+                    }
+                    Sleep(10);
+                    continue;
                 }
+                g_SwapChainOccluded = false;
+            }
+
+            const bool smoke_resize_now = smoke_test && smoke_rendered_frames == 5 && !smoke_resized;
+            const bool smoke_dpi_now = smoke_test && smoke_rendered_frames == 7 && !smoke_dpi_rebuilt;
+            if (smoke_resize_now) {
+                g_ResizeWidth = 1280;
+                g_ResizeHeight = 720;
+            }
+            if (smoke_dpi_now) {
+                g_PendingDpiScale = std::abs(current_dpi - 1.25f) > 0.01f ? 1.25f : 1.5f;
             }
 
             if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
@@ -309,7 +340,7 @@ int main(int argc, char** argv) {
                 CleanupRenderTarget();
                 const HRESULT rhr = g_pSwapChain->ResizeBuffers(0, rw, rh, DXGI_FORMAT_UNKNOWN, 0);
                 if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
-                    if (!RecreateDeviceD3D(hwnd)) {
+                    if (!RecreateDeviceD3D(hwnd, smoke_test)) {
                         exit_code = 1;
                         break;
                     }
@@ -317,6 +348,9 @@ int main(int argc, char** argv) {
                     if (!CreateRenderTarget()) {
                         exit_code = 1;
                         break;
+                    }
+                    if (smoke_resize_now) {
+                        smoke_resized = true;
                     }
                 } else {
                     // Attempt recovery of RTV on transient resize failure
@@ -335,11 +369,14 @@ int main(int argc, char** argv) {
                     fonts = wavedock::load_fonts(io, current_dpi);
                     wavedock::apply_theme(app.dark_mode(), hwnd, current_dpi);
                     app.on_dpi_changed(current_dpi, fonts);
+                    if (smoke_dpi_now) {
+                        smoke_dpi_rebuilt = true;
+                    }
                 }
             }
 
             if (smoke_test) {
-                app.step_smoke_test_frame(smoke_frames);
+                app.step_smoke_test_frame(smoke_rendered_frames);
             }
             app.tick();
 
@@ -350,30 +387,57 @@ int main(int argc, char** argv) {
             app.render();
 
             ImGui::Render();
-            if (g_mainRenderTargetView && g_pd3dDeviceContext) {
+            ImDrawData* draw_data = ImGui::GetDrawData();
+            const bool can_render = g_mainRenderTargetView && g_pd3dDeviceContext;
+            if (can_render) {
                 g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
                 g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
-                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                ImGui_ImplDX11_RenderDrawData(draw_data);
             }
 
             const UINT sync_interval = smoke_test ? 0u : 1u;
             const HRESULT phr = g_pSwapChain->Present(sync_interval, 0);
             if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
-                if (!RecreateDeviceD3D(hwnd)) {
+                if (!RecreateDeviceD3D(hwnd, smoke_test)) {
                     exit_code = 1;
                     break;
                 }
             }
             g_SwapChainOccluded = (phr == DXGI_STATUS_OCCLUDED);
 
-            if (smoke_test && ++smoke_frames >= 10) {
-                done = true;
+            if (smoke_test) {
+                if (g_SwapChainOccluded) {
+                    if (++smoke_occluded_ticks > 200) {
+                        break;
+                    }
+                } else if (phr == S_OK && can_render && draw_data && draw_data->TotalVtxCount > 0) {
+                    smoke_occluded_ticks = 0;
+                    if (++smoke_rendered_frames >= 10) {
+                        done = true;
+                    }
+                } else {
+                    exit_code = 1;
+                    break;
+                }
+            }
+        }
+        if (smoke_test) {
+            const bool passed = exit_code == 0 && smoke_rendered_frames >= 10 &&
+                                smoke_resized && smoke_dpi_rebuilt;
+            std::fprintf(passed ? stdout : stderr,
+                         "WaveDock smoke test %s: rendered=%d, resize(frame 5)=%s, DPI(frame 7)=%s, "
+                         "consecutive occluded ticks=%d\n",
+                         passed ? "passed" : "failed", smoke_rendered_frames,
+                         smoke_resized ? "ok" : "missing", smoke_dpi_rebuilt ? "ok" : "missing",
+                         smoke_occluded_ticks);
+            if (!passed) {
+                exit_code = 1;
             }
         }
     }
 
     ImPlot::DestroyContext();
-    ImGui_ImplDX11_Shutdown();
+    ShutdownDx11Backend();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
 

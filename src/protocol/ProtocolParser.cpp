@@ -44,7 +44,7 @@ bool parse_double_exact(std::string_view sv, double& out) {
     const char* end = sv.data() + sv.size();
     if (*begin == '+') {
         ++begin;
-        if (begin == end) {
+        if (begin == end || *begin == '-' || *begin == '+') {
             return false;
         }
     }
@@ -54,6 +54,63 @@ bool parse_double_exact(std::string_view sv, double& out) {
         return false;
     }
     out = val;
+    return true;
+}
+
+bool is_valid_kv_key(std::string_view key) {
+    if (key.empty() || key.size() > kMaxKeyBytes) {
+        return false;
+    }
+    size_t i = 0;
+    while (i < key.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(key[i]);
+        if (b0 < 0x80) {
+            if (b0 < 0x20 || b0 == 0x7F || b0 == '=' || b0 == ':') {
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if ((b0 & 0xE0) == 0xC0) {
+            if (b0 < 0xC2 || i + 1 >= key.size()) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(key[i + 1]);
+            if ((b1 & 0xC0) != 0x80) {
+                return false;
+            }
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= key.size()) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(key[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(key[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0)) {
+                return false;
+            }
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (b0 > 0xF4 || i + 3 >= key.size()) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(key[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(key[i + 2]);
+            const uint8_t b3 = static_cast<uint8_t>(key[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F)) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -100,16 +157,18 @@ void ProtocolParser::set_protocol(ProtocolType type) {
     }
 }
 
-void ProtocolParser::notify_discontinuity() {
+void ProtocolParser::notify_discontinuity(bool discard_first_line) {
     buffer_.clear();
     read_pos_ = 0;
     discarding_oversize_line_ = false;
+    discard_until_newline_ = discard_first_line;
     jf_synced_ = false;
     jf_expected_channels_ = 0;
 }
 
 void ProtocolParser::reset() {
-    notify_discontinuity();
+    notify_discontinuity(false);
+    jf_last_channels_ = 0;
     valid_frames_ = 0;
     dropped_bytes_ = 0;
 }
@@ -163,6 +222,22 @@ size_t ProtocolParser::feed(std::span<const uint8_t> bytes,
 
 bool ProtocolParser::next_text_line(std::string_view& out_line) {
     while (read_pos_ < buffer_.size()) {
+        if (discard_until_newline_) {
+            auto nl = std::find(buffer_.begin() + static_cast<ptrdiff_t>(read_pos_),
+                                buffer_.end(), static_cast<uint8_t>('\n'));
+            if (nl == buffer_.end()) {
+                dropped_bytes_ += (buffer_.size() - read_pos_);
+                read_pos_ = buffer_.size();
+                return false;
+            }
+            const size_t nl_idx = static_cast<size_t>(std::distance(buffer_.begin(), nl));
+            dropped_bytes_ += (nl_idx + 1 - read_pos_);
+            read_pos_ = nl_idx + 1;
+            discard_until_newline_ = false;
+            discarding_oversize_line_ = false;
+            continue;
+        }
+
         auto nl = std::find(buffer_.begin() + static_cast<ptrdiff_t>(read_pos_),
                             buffer_.end(), static_cast<uint8_t>('\n'));
         if (nl == buffer_.end()) {
@@ -234,13 +309,12 @@ size_t ProtocolParser::parse_firewater(const std::function<void(const ParsedFram
             if (!tokens.empty() && tokens.back().empty()) {
                 tokens.pop_back();
             }
-            if (tokens.size() > kMaxChannelsPerFrame) {
-                tokens.resize(kMaxChannelsPerFrame);
-            }
             for (std::string_view tok : tokens) {
                 if (tok.empty()) {
                     // Middle empty field (e.g. "1,,3") preserves column alignment via NaN.
-                    frame.values.push_back(std::numeric_limits<double>::quiet_NaN());
+                    if (frame.values.size() < kMaxChannelsPerFrame) {
+                        frame.values.push_back(std::numeric_limits<double>::quiet_NaN());
+                    }
                 } else {
                     double v = 0.0;
                     if (!parse_double_exact(tok, v)) {
@@ -248,7 +322,9 @@ size_t ProtocolParser::parse_firewater(const std::function<void(const ParsedFram
                         break;
                     }
                     has_finite = true;
-                    frame.values.push_back(v);
+                    if (frame.values.size() < kMaxChannelsPerFrame) {
+                        frame.values.push_back(v);
+                    }
                 }
             }
         } else {
@@ -266,16 +342,15 @@ size_t ProtocolParser::parse_firewater(const std::function<void(const ParsedFram
                        line[next] != ';' && line[next] != '\t' && line[next] != ' ') {
                     ++next;
                 }
-                if (frame.values.size() >= kMaxChannelsPerFrame) {
-                    break;
-                }
                 double v = 0.0;
                 if (!parse_double_exact(line.substr(i, next - i), v)) {
                     line_ok = false;
                     break;
                 }
                 has_finite = true;
-                frame.values.push_back(v);
+                if (frame.values.size() < kMaxChannelsPerFrame) {
+                    frame.values.push_back(v);
+                }
                 i = next;
             }
         }
@@ -295,6 +370,38 @@ size_t ProtocolParser::parse_firewater(const std::function<void(const ParsedFram
 size_t ProtocolParser::parse_justfloat(const std::function<void(const ParsedFrame&)>& on_frame) {
     size_t frames = 0;
     ParsedFrame frame;
+    ParsedFrame frame2;
+
+    auto try_lock_at = [&](size_t start,
+                           size_t payload_bytes,
+                           ParsedFrame& f1,
+                           ParsedFrame& f2) -> bool {
+        if (payload_bytes < sizeof(float) ||
+            (payload_bytes % sizeof(float)) != 0 ||
+            payload_bytes > kMaxChannelsPerFrame * sizeof(float)) {
+            return false;
+        }
+        const size_t frame_total = payload_bytes + kJustFloatTailSize;
+        const size_t tail1 = start + payload_bytes;
+        const size_t frame2_start = start + frame_total;
+        const size_t tail2 = frame2_start + payload_bytes;
+        if (tail2 + kJustFloatTailSize > buffer_.size()) {
+            return false;
+        }
+        const uint8_t* data = buffer_.data();
+        if (std::memcmp(data + tail1, kJustFloatTail.data(), kJustFloatTailSize) != 0 ||
+            std::memcmp(data + tail2, kJustFloatTail.data(), kJustFloatTailSize) != 0) {
+            return false;
+        }
+        return decode_justfloat_payload(data + start, payload_bytes, f1) &&
+               decode_justfloat_payload(data + frame2_start, payload_bytes, f2);
+    };
+
+    constexpr size_t kMaxFrameTotal = kMaxChannelsPerFrame * sizeof(float) + kJustFloatTailSize;
+    constexpr size_t kMaxSyncWindow = 2 * kMaxFrameTotal;
+    std::vector<size_t> tails;
+    bool tails_scanned = false;
+    size_t first_tail = 0;
 
     while ((buffer_.size() - read_pos_) >= kJustFloatTailSize) {
         const size_t avail = buffer_.size() - read_pos_;
@@ -316,43 +423,97 @@ size_t ProtocolParser::parse_justfloat(const std::function<void(const ParsedFram
                 }
                 continue;
             }
-            // Tail not at expected aligned boundary -> drop into resync scan.
+            // Tail not at expected aligned boundary -> drop into 2-frame candidate resync.
             jf_synced_ = false;
+            jf_last_channels_ = jf_expected_channels_;
             jf_expected_channels_ = 0;
         }
 
-        auto it = std::search(buffer_.begin() + static_cast<ptrdiff_t>(read_pos_),
-                              buffer_.end(),
-                              kJustFloatTail.begin(), kJustFloatTail.end());
-        if (it == buffer_.end()) {
-            constexpr size_t kMaxKeep = kMaxChannelsPerFrame * sizeof(float) + kJustFloatTailSize - 1;
-            if (avail > kMaxKeep) {
-                const size_t drop = avail - kMaxKeep;
-                read_pos_ += drop;
-                dropped_bytes_ += drop;
+        if (!tails_scanned) {
+            for (size_t pos = read_pos_; pos <= buffer_.size() - kJustFloatTailSize; ++pos) {
+                if (std::memcmp(buffer_.data() + pos, kJustFloatTail.data(), kJustFloatTailSize) == 0) {
+                    tails.push_back(pos);
+                }
             }
-            break;
+            tails_scanned = true;
+        }
+        while (first_tail < tails.size() && tails[first_tail] < read_pos_) {
+            ++first_tail;
         }
 
-        const size_t tail_pos = static_cast<size_t>(std::distance(buffer_.begin(), it));
-        const size_t payload_bytes = tail_pos - read_pos_;
-        const size_t frame_total = payload_bytes + kJustFloatTailSize;
+        struct Candidate {
+            size_t start = 0;
+            size_t payload = 0;
 
-        if (decode_justfloat_payload(buffer_.data() + read_pos_, payload_bytes, frame)) {
-            ++frames;
-            ++valid_frames_;
+            bool precedes(const Candidate& other) const {
+                return other.payload == 0 || start < other.start ||
+                       (start == other.start && payload < other.payload);
+            }
+        };
+        Candidate best_any;
+        Candidate best_preferred;
+        for (size_t i = first_tail; i < tails.size(); ++i) {
+            const size_t tail1 = tails[i];
+            // A later tail cannot yield an earlier start or a preferred match in this window.
+            if (best_any.payload != 0 && tail1 - best_any.start > kMaxSyncWindow) {
+                break;
+            }
+            for (size_t j = i + 1; j < tails.size(); ++j) {
+                const size_t frame_total = tails[j] - tail1;
+                if (frame_total > kMaxFrameTotal) {
+                    break;
+                }
+                if (frame_total < sizeof(float) + kJustFloatTailSize ||
+                    frame_total % sizeof(float) != 0) {
+                    continue;
+                }
+                const size_t payload = frame_total - kJustFloatTailSize;
+                if (tail1 - read_pos_ < payload) {
+                    continue;
+                }
+                const Candidate candidate{tail1 - payload, payload};
+                const bool improves_any = candidate.precedes(best_any);
+                const bool improves_preferred = payload / sizeof(float) == jf_last_channels_ &&
+                                                candidate.precedes(best_preferred);
+                if ((improves_any || improves_preferred) &&
+                    try_lock_at(candidate.start, payload, frame, frame2)) {
+                    if (improves_any) {
+                        best_any = candidate;
+                    }
+                    if (improves_preferred) {
+                        best_preferred = candidate;
+                    }
+                }
+            }
+        }
+
+        if (best_any.payload != 0) {
+            const Candidate match = best_preferred.payload != 0 &&
+                                    best_preferred.start - best_any.start <= kMaxFrameTotal
+                                        ? best_preferred : best_any;
+            const size_t matched_start = match.start;
+            try_lock_at(matched_start, match.payload, frame, frame2);
+            dropped_bytes_ += matched_start - read_pos_;
+            const size_t frame_total = match.payload + kJustFloatTailSize;
+            read_pos_ = matched_start + 2 * frame_total;
             jf_synced_ = true;
             jf_expected_channels_ = frame.values.size();
-            read_pos_ += frame_total;
+            jf_last_channels_ = jf_expected_channels_;
+            frames += 2;
+            valid_frames_ += 2;
             if (on_frame) {
                 on_frame(frame);
+                on_frame(frame2);
             }
-        } else {
-            dropped_bytes_ += frame_total;
-            read_pos_ += frame_total;
-            jf_synced_ = false;
-            jf_expected_channels_ = 0;
+            continue;
         }
+
+        if (avail > kMaxSyncWindow) {
+            const size_t drop = avail - kMaxSyncWindow;
+            read_pos_ += drop;
+            dropped_bytes_ += drop;
+        }
+        break;
     }
 
     return frames;
@@ -374,6 +535,7 @@ size_t ProtocolParser::parse_keyvalue(const std::function<void(const ParsedFrame
         ParsedFrame frame;
         frame.is_keyed = true;
         const bool has_comma = (line.find(',') != std::string_view::npos);
+        bool line_ok = true;
         size_t i = 0;
 
         while (i < line.size()) {
@@ -406,21 +568,17 @@ size_t ProtocolParser::parse_keyvalue(const std::function<void(const ParsedFrame
             if (tok.empty()) {
                 continue;
             }
-            size_t sep = tok.find('=');
+            const size_t sep = tok.find_first_of("=:");
             if (sep == std::string_view::npos) {
-                sep = tok.find(':');
-            }
-            if (sep == std::string_view::npos) {
-                continue;
+                line_ok = false;
+                break;
             }
             std::string_view key = trim_sv(tok.substr(0, sep));
             std::string_view val_sv = trim_sv(tok.substr(sep + 1));
-            if (key.empty() || key.size() > kMaxKeyBytes) {
-                continue;
-            }
             double val = 0.0;
-            if (!parse_double_exact(val_sv, val)) {
-                continue;
+            if (!is_valid_kv_key(key) || !parse_double_exact(val_sv, val)) {
+                line_ok = false;
+                break;
             }
 
             // Deduplicate duplicate keys in the same line (last-value-wins).
@@ -434,7 +592,7 @@ size_t ProtocolParser::parse_keyvalue(const std::function<void(const ParsedFrame
             }
         }
 
-        if (!frame.values.empty()) {
+        if (line_ok && !frame.values.empty()) {
             ++frames;
             ++valid_frames_;
             if (on_frame) {

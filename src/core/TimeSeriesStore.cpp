@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 
 namespace wavedock {
 
@@ -22,6 +23,12 @@ constexpr std::array<std::array<float, 4>, 12> kDefaultOscilloscopePalette = {{
     {0.51f, 0.55f, 0.97f, 1.0f}, // Indigo
     {0.99f, 0.88f, 0.28f, 1.0f}  // Yellow
 }};
+
+size_t memory_block_limit(size_t channels) noexcept {
+    const size_t bytes_per_block = sizeof(TimeSeriesBlock) +
+                                   std::max<size_t>(1, channels) * sizeof(TimeSeriesChannelBlock);
+    return std::max<size_t>(1, TimeSeriesStore::kMaxMemoryBytes / bytes_per_block);
+}
 
 struct StatAccumulator {
     size_t count = 0;
@@ -45,7 +52,8 @@ struct StatAccumulator {
         min = std::min(min, v);
         max = std::max(max, v);
         ++count;
-        mean += (v - mean) / static_cast<double>(count);
+        const double inv_n = 1.0 / static_cast<double>(count);
+        mean = mean * (1.0 - inv_n) + v * inv_n;
 
         const double av = std::abs(v);
         if (av > 0.0) {
@@ -106,7 +114,7 @@ struct StatAccumulator {
     }
 };
 
-void update_channel_block_on_push(double v, uint16_t off, auto& cb) {
+void update_channel_block_on_push(double v, uint16_t off, TimeSeriesChannelBlock& cb) {
     cb.values[off] = v;
     if (!std::isfinite(v)) {
         cb.has_nan = true;
@@ -132,7 +140,8 @@ void update_channel_block_on_push(double v, uint16_t off, auto& cb) {
         cb.max_off = off;
     }
     ++cb.finite_count;
-    cb.mean_v += (v - cb.mean_v) / static_cast<double>(cb.finite_count);
+    const double inv_n = 1.0 / static_cast<double>(cb.finite_count);
+    cb.mean_v = cb.mean_v * (1.0 - inv_n) + v * inv_n;
 
     const double av = std::abs(v);
     if (av > 0.0) {
@@ -147,32 +156,75 @@ void update_channel_block_on_push(double v, uint16_t off, auto& cb) {
     }
 }
 
+bool block_has_any_finite(const TimeSeriesBlock& blk) noexcept {
+    for (const auto& cb : blk.ch) {
+        if (cb.finite_count > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 TimeSeriesStore::TimeSeriesStore(size_t max_points)
-    : max_points_(std::clamp<size_t>(max_points, 1000, 5000000)),
+    : max_points_(std::clamp<size_t>(max_points, 1000, kMaxAllowedPoints)),
       palette_(kDefaultOscilloscopePalette) {}
 
-void TimeSeriesStore::ensure_channels(size_t num_channels) {
+size_t TimeSeriesStore::effective_max_points_for(size_t ch_count) const noexcept {
+    const size_t mem_cap = memory_block_limit(ch_count) * kBlockSize;
+    return std::clamp<size_t>(std::min(max_points_, mem_cap), 1000, kMaxAllowedPoints);
+}
+
+size_t TimeSeriesStore::effective_max_points() const noexcept {
+    return effective_max_points_for(meta_.size());
+}
+
+bool TimeSeriesStore::ensure_channels(size_t num_channels) {
     if (num_channels <= meta_.size()) {
-        return;
+        return true;
     }
     const size_t old_count = meta_.size();
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
 
-    meta_.resize(num_channels);
-    for (size_t c = old_count; c < num_channels; ++c) {
-        meta_[c].name = "CH" + std::to_string(c);
-        const auto& col = palette_[c % palette_.size()];
-        std::copy(col.begin(), col.end(), meta_[c].color);
+    // Respect byte budget before expanding per-block channel arrays.
+    const size_t next_limit = effective_max_points_for(num_channels);
+    if (total_samples_ > next_limit) {
+        evict_excess(next_limit);
+    }
+    if (blocks_.size() > memory_block_limit(num_channels)) {
+        // A partially evicted head still consumes a full block.
+        evict_excess(total_samples_ - (blocks_.front()->count - head_offset_));
     }
 
-    for (auto& blk : blocks_) {
-        blk.ch.resize(num_channels);
+    try {
+        meta_.resize(num_channels);
         for (size_t c = old_count; c < num_channels; ++c) {
-            blk.ch[c].values.fill(nan_val);
-            blk.ch[c].has_nan = (blk.count > 0);
+            meta_[c].name = "CH" + std::to_string(c);
+            const auto& col = palette_[c % palette_.size()];
+            std::copy(col.begin(), col.end(), meta_[c].color);
         }
+
+        for (auto& blk : blocks_) {
+            if (blk.use_count() > 1) {
+                blk = std::make_shared<DataBlock>(*blk);
+            }
+            blk->ch.reserve(num_channels);
+            blk->ch.resize(num_channels);
+            for (size_t c = old_count; c < num_channels; ++c) {
+                blk->ch[c].values.fill(nan_val);
+                blk->ch[c].has_nan = (blk->count > 0);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        meta_.resize(old_count);
+        for (auto& blk : blocks_) {
+            if (blk && blk->ch.size() > old_count) {
+                blk->ch.resize(old_count);
+            }
+        }
+        return false;
     }
 }
 
@@ -182,10 +234,14 @@ void TimeSeriesStore::append_frame(double timestamp_sec,
     if (values.empty()) {
         return;
     }
-    const size_t num_ch = std::min(values.size(), kMaxChannels);
-    ensure_channels(num_ch);
+    const size_t target_ch = std::min(values.size(), kMaxChannels);
+    (void)ensure_channels(target_ch);
+    const size_t num_ch = std::min(target_ch, meta_.size());
+    if (num_ch == 0) {
+        return;
+    }
 
-    if (names.size() == num_ch) {
+    if (names.size() >= num_ch) {
         for (size_t c = 0; c < num_ch; ++c) {
             if (!names[c].empty() && !meta_[c].user_renamed && meta_[c].protocol_key.empty()) {
                 meta_[c].name = names[c];
@@ -205,10 +261,11 @@ void TimeSeriesStore::append_keyed_frame(double timestamp_sec,
 
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
     std::vector<double> row(meta_.size(), nan_val);
+    bool any_mapped = false;
 
     for (size_t i = 0; i < keys.size(); ++i) {
         const std::string& key = keys[i];
-        if (key.empty()) {
+        if (key.empty() || !std::isfinite(values[i])) {
             continue;
         }
         auto it = key_to_channel_.find(key);
@@ -216,13 +273,13 @@ void TimeSeriesStore::append_keyed_frame(double timestamp_sec,
         if (it != key_to_channel_.end()) {
             ch_idx = it->second;
         } else {
-            // Reuse an unkeyed positional channel if one exists without protocol_key?
-            // Safer: allocate a dedicated channel index up to kMaxChannels so keys never collide.
             if (meta_.size() >= kMaxChannels) {
                 continue;
             }
             ch_idx = meta_.size();
-            ensure_channels(ch_idx + 1);
+            if (!ensure_channels(ch_idx + 1) || ch_idx >= meta_.size()) {
+                continue;
+            }
             meta_[ch_idx].protocol_key = key;
             if (!meta_[ch_idx].user_renamed) {
                 meta_[ch_idx].name = key;
@@ -230,9 +287,15 @@ void TimeSeriesStore::append_keyed_frame(double timestamp_sec,
             key_to_channel_.emplace(key, ch_idx);
             row.resize(meta_.size(), nan_val);
         }
-        row[ch_idx] = values[i];
+        if (ch_idx < row.size()) {
+            row[ch_idx] = values[i];
+            any_mapped = true;
+        }
     }
 
+    if (!any_mapped) {
+        return;
+    }
     append_row_values(timestamp_sec, row);
 }
 
@@ -247,13 +310,45 @@ void TimeSeriesStore::append_row_values(double timestamp_sec, const std::vector<
         }
     }
 
-    if (blocks_.empty() || blocks_.back().count == kBlockSize) {
-        DataBlock blk;
-        blk.ch.resize(meta_.size());
-        blocks_.push_back(std::move(blk));
+    if (blocks_.empty() || blocks_.back()->count == kBlockSize) {
+        if (blocks_.size() >= memory_block_limit(meta_.size())) {
+            evict_excess(total_samples_ - (blocks_.front()->count - head_offset_));
+        }
+        std::shared_ptr<DataBlock> blk;
+        try {
+            blk = std::make_shared<DataBlock>();
+            blk->ch.resize(meta_.size());
+            blocks_.push_back(std::move(blk));
+        } catch (const std::bad_alloc&) {
+            // Release a partial new allocation before reclaiming whole old blocks.
+            blk.reset();
+            if (blocks_.size() > 1) {
+                for (size_t reclaimed = 0; reclaimed < 64 && blocks_.size() > 1; ++reclaimed) {
+                    const bool exclusive = blocks_.front().use_count() == 1;
+                    total_samples_ -= blocks_.front()->count - head_offset_;
+                    blocks_.pop_front();
+                    head_offset_ = 0;
+                    if (exclusive) {
+                        break;
+                    }
+                }
+                for (auto& m : meta_) {
+                    m.stats_dirty = true;
+                }
+                try {
+                    blk = std::make_shared<DataBlock>();
+                    blk->ch.resize(meta_.size());
+                    blocks_.push_back(std::move(blk));
+                } catch (const std::bad_alloc&) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
     }
 
-    DataBlock& back = blocks_.back();
+    DataBlock& back = *blocks_.back();
     const uint16_t off = back.count;
     back.ts[off] = timestamp_sec;
     back.count = static_cast<uint16_t>(off + 1);
@@ -278,14 +373,16 @@ void TimeSeriesStore::append_row_values(double timestamp_sec, const std::vector<
                     m.min_val = std::min(m.min_val, v);
                     m.max_val = std::max(m.max_val, v);
                     ++m.sample_count;
-                    m.avg_val += (v - m.avg_val) / static_cast<double>(m.sample_count);
+                    const double inv_n = 1.0 / static_cast<double>(m.sample_count);
+                    m.avg_val = m.avg_val * (1.0 - inv_n) + v * inv_n;
                 }
             }
         }
     }
 
-    if (total_samples_ > max_points_) {
-        evict_excess();
+    const size_t limit = effective_max_points();
+    if (total_samples_ > limit) {
+        evict_excess(limit);
     }
 }
 
@@ -309,10 +406,10 @@ void TimeSeriesStore::append_gap(double timestamp_sec) {
     append_row_values(timestamp_sec, empty_row);
 }
 
-void TimeSeriesStore::evict_excess() {
-    while (total_samples_ > max_points_ && !blocks_.empty()) {
-        const size_t excess = total_samples_ - max_points_;
-        DataBlock& front = blocks_.front();
+void TimeSeriesStore::evict_excess(size_t limit) {
+    while (total_samples_ > limit && !blocks_.empty()) {
+        const size_t excess = total_samples_ - limit;
+        const DataBlock& front = *blocks_.front();
         const size_t front_avail = front.count - head_offset_;
 
         if (excess >= front_avail) {
@@ -344,6 +441,10 @@ void TimeSeriesStore::evict_excess() {
     }
 }
 
+void TimeSeriesStore::evict_excess() {
+    evict_excess(effective_max_points());
+}
+
 void TimeSeriesStore::refresh_channel_stats(size_t c) const {
     ChannelMeta& m = meta_[c];
     m.stats_dirty = false;
@@ -359,7 +460,7 @@ void TimeSeriesStore::refresh_channel_stats(size_t c) const {
 
     StatAccumulator acc;
     for (size_t b = 0; b < blocks_.size(); ++b) {
-        const DataBlock& blk = blocks_[b];
+        const DataBlock& blk = *blocks_[b];
         const ChannelBlock& cb = blk.ch[c];
         const size_t start_off = (b == 0) ? head_offset_ : 0;
         const size_t end_off = blk.count;
@@ -387,10 +488,12 @@ void TimeSeriesStore::refresh_channel_stats(size_t c) const {
         m.avg_val = acc.mean;
         m.sample_count = acc.count;
         m.has_data = true;
-        // Find most recent finite value in retained blocks
         bool found_latest = false;
         for (size_t b_rev = blocks_.size(); b_rev-- > 0 && !found_latest;) {
-            const DataBlock& blk = blocks_[b_rev];
+            const DataBlock& blk = *blocks_[b_rev];
+            if (blk.ch[c].finite_count == 0) {
+                continue;
+            }
             const size_t start_off = (b_rev == 0) ? head_offset_ : 0;
             for (size_t off = blk.count; off-- > start_off;) {
                 const double v = blk.ch[c].values[off];
@@ -428,20 +531,21 @@ void TimeSeriesStore::clear_all() {
 }
 
 void TimeSeriesStore::set_max_points(size_t max_points) {
-    max_points_ = std::clamp<size_t>(max_points, 1000, 5000000);
-    if (total_samples_ > max_points_) {
-        evict_excess();
+    max_points_ = std::clamp<size_t>(max_points, 1000, kMaxAllowedPoints);
+    const size_t limit = effective_max_points();
+    if (total_samples_ > limit) {
+        evict_excess(limit);
     }
 }
 
 double TimeSeriesStore::timestamp_at(size_t logical_idx) const noexcept {
     const size_t g = head_offset_ + logical_idx;
-    return blocks_[g / kBlockSize].ts[g % kBlockSize];
+    return blocks_[g / kBlockSize]->ts[g % kBlockSize];
 }
 
 double TimeSeriesStore::value_at(size_t channel_idx, size_t logical_idx) const noexcept {
     const size_t g = head_offset_ + logical_idx;
-    return blocks_[g / kBlockSize].ch[channel_idx].values[g % kBlockSize];
+    return blocks_[g / kBlockSize]->ch[channel_idx].values[g % kBlockSize];
 }
 
 std::pair<double, double> TimeSeriesStore::time_bounds() const noexcept {
@@ -527,8 +631,10 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
         return;
     }
 
+    // Hard cap <= 20 points/bucket so saturated NaN-storm buckets never exhaust budget.
+    constexpr size_t kMaxBudgetPerBucket = 20;
     const size_t buckets = static_cast<size_t>(std::max(256, pixel_width));
-    const size_t output_budget = buckets * 6 + 16;
+    const size_t output_budget = buckets * kMaxBudgetPerBucket + 32;
     const double t_lo = std::min(x_min, timestamp_at(i0));
     const double t_hi = std::max(x_max, timestamp_at(i1 - 1));
     const double t_span = std::max(1e-12, t_hi - t_lo);
@@ -562,39 +668,91 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
                 }
             }
         }
+
+        double span() const noexcept { return active ? (max_v - min_v) : -1.0; }
+        double max_abs() const noexcept {
+            return active ? std::max(std::abs(min_v), std::abs(max_v)) : -1.0;
+        }
     };
 
     size_t cur_bucket = 0;
+    size_t bucket_emitted = 0;
+    bool bucket_saturated = false;
+    bool has_emitted_finite = false;
+    size_t last_emitted_finite_idx = 0;
+    bool has_seen_nan = false;
+    size_t last_seen_nan_idx = 0;
+    double last_seen_nan_ts = 0.0;
     SegTrack seg;
+    SegTrack best_overflow_seg;
 
     auto bucket_of = [&](double t) -> size_t {
         const double norm = std::clamp((t - t_lo) / t_span, 0.0, 0.9999999);
         return static_cast<size_t>(norm * static_cast<double>(buckets));
     };
 
-    auto flush_seg = [&]() {
-        if (!seg.active || out_x.size() >= output_budget) {
-            seg.active = false;
+    auto emit_seg = [&](const SegTrack& s) {
+        if (!s.active || out_x.size() >= output_budget) {
             return;
         }
-        std::array<size_t, 4> pts = {seg.first_idx, seg.min_idx, seg.max_idx, seg.last_idx};
+        std::array<size_t, 4> pts = {s.first_idx, s.min_idx, s.max_idx, s.last_idx};
         std::sort(pts.begin(), pts.end());
         size_t prev = SIZE_MAX;
         for (size_t idx : pts) {
             if (idx != prev) {
+                if (out_x.size() >= output_budget) {
+                    break;
+                }
                 out_x.push_back(timestamp_at(idx));
                 out_y.push_back(value_at(channel_idx, idx));
+                ++bucket_emitted;
                 prev = idx;
+                has_emitted_finite = true;
+                last_emitted_finite_idx = idx;
             }
         }
-        seg.active = false;
     };
 
     auto emit_nan = [&](double t) {
         if (!out_y.empty() && std::isfinite(out_y.back()) && out_x.size() < output_budget) {
             out_x.push_back(t);
             out_y.push_back(nan_val);
+            ++bucket_emitted;
         }
+    };
+
+    auto consider_overflow_seg = [&](SegTrack& s) {
+        if (!s.active) {
+            return;
+        }
+        if (!best_overflow_seg.active ||
+            s.span() > best_overflow_seg.span() ||
+            (s.span() == best_overflow_seg.span() && s.max_abs() > best_overflow_seg.max_abs())) {
+            best_overflow_seg = s;
+        }
+        s.active = false;
+    };
+
+    auto finish_bucket = [&]() {
+        if (!bucket_saturated) {
+            emit_seg(seg);
+            seg.active = false;
+        } else {
+            consider_overflow_seg(seg);
+            if (best_overflow_seg.active) {
+                if (!out_y.empty() && std::isfinite(out_y.back())) {
+                    emit_nan(timestamp_at(best_overflow_seg.first_idx));
+                }
+                emit_seg(best_overflow_seg);
+                best_overflow_seg.active = false;
+            }
+            if (has_emitted_finite && has_seen_nan && last_seen_nan_idx > last_emitted_finite_idx) {
+                emit_nan(last_seen_nan_ts);
+            }
+        }
+        bucket_emitted = 0;
+        bucket_saturated = false;
+        best_overflow_seg.active = false;
     };
 
     size_t idx = i0;
@@ -604,7 +762,7 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
         const size_t g = head_offset_ + idx;
         const size_t blk_idx = g / kBlockSize;
         const size_t off = g % kBlockSize;
-        const DataBlock& blk = blocks_[blk_idx];
+        const DataBlock& blk = *blocks_[blk_idx];
         const size_t blk_end_idx = idx + (blk.count - off);
         const size_t end_in_blk = std::min(i1, blk_end_idx);
 
@@ -618,7 +776,7 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
                     cur_bucket = b_start;
                     initialized_bucket = true;
                 } else if (b_start != cur_bucket) {
-                    flush_seg();
+                    finish_bucket();
                     cur_bucket = b_start;
                 }
                 const ChannelBlock& cb = blk.ch[channel_idx];
@@ -632,7 +790,8 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
         }
 
         const ChannelBlock& cb = blk.ch[channel_idx];
-        for (size_t k = off; k < off + (end_in_blk - idx); ++k, ++idx) {
+        const size_t end_off = off + (end_in_blk - idx);
+        for (size_t k = off; k < end_off; ++k, ++idx) {
             const double t = blk.ts[k];
             const double y = cb.values[k];
             const size_t b = bucket_of(t);
@@ -640,20 +799,29 @@ void TimeSeriesStore::extract_decimated(size_t channel_idx,
                 cur_bucket = b;
                 initialized_bucket = true;
             } else if (b != cur_bucket) {
-                flush_seg();
+                finish_bucket();
                 cur_bucket = b;
             }
 
             if (std::isfinite(y)) {
                 seg.add(idx, y);
             } else {
-                flush_seg();
-                emit_nan(t);
+                has_seen_nan = true;
+                last_seen_nan_idx = idx;
+                last_seen_nan_ts = t;
+                if (!bucket_saturated && bucket_emitted + 11 <= kMaxBudgetPerBucket) {
+                    emit_seg(seg);
+                    seg.active = false;
+                    emit_nan(t);
+                } else {
+                    bucket_saturated = true;
+                    consider_overflow_seg(seg);
+                }
             }
         }
     }
 
-    flush_seg();
+    finish_bucket();
 }
 
 RangeStats TimeSeriesStore::compute_range_stats(size_t channel_idx, double x_min, double x_max) const {
@@ -674,7 +842,7 @@ RangeStats TimeSeriesStore::compute_range_stats(size_t channel_idx, double x_min
         const size_t g = head_offset_ + idx;
         const size_t blk_idx = g / kBlockSize;
         const size_t off = g % kBlockSize;
-        const DataBlock& blk = blocks_[blk_idx];
+        const DataBlock& blk = *blocks_[blk_idx];
         const size_t blk_end_idx = idx + (blk.count - off);
         const size_t end_in_blk = std::min(i1, blk_end_idx);
         const ChannelBlock& cb = blk.ch[channel_idx];
@@ -753,7 +921,7 @@ std::optional<size_t> TimeSeriesStore::nearest_index(double x) const {
 
     auto row_has_finite = [&](size_t logical_idx) -> bool {
         const size_t g = head_offset_ + logical_idx;
-        const DataBlock& blk = blocks_[g / kBlockSize];
+        const DataBlock& blk = *blocks_[g / kBlockSize];
         const size_t off = g % kBlockSize;
         for (const auto& ch : blk.ch) {
             if (std::isfinite(ch.values[off])) {
@@ -778,27 +946,132 @@ std::optional<size_t> TimeSeriesStore::nearest_index(double x) const {
         return best;
     }
 
-    for (size_t d = 1; d < total_samples_; ++d) {
-        const bool has_l = (best >= d);
-        const bool has_r = (best + d < total_samples_);
-        if (!has_l && !has_r) {
+    std::optional<size_t> left_opt;
+    size_t i = best;
+    while (i > 0) {
+        const size_t cand = i - 1;
+        const size_t g = head_offset_ + cand;
+        const size_t blk_idx = g / kBlockSize;
+        const size_t off = g % kBlockSize;
+        const DataBlock& blk = *blocks_[blk_idx];
+        if (!block_has_any_finite(blk)) {
+            const size_t skip = off + 1;
+            i = (cand + 1 > skip) ? (cand + 1 - skip) : 0;
+            continue;
+        }
+        if (row_has_finite(cand)) {
+            left_opt = cand;
             break;
         }
-        const bool ok_l = has_l && row_has_finite(best - d);
-        const bool ok_r = has_r && row_has_finite(best + d);
-        if (ok_l && ok_r) {
-            return (std::abs(timestamp_at(best - d) - x) <= std::abs(timestamp_at(best + d) - x))
-                       ? (best - d)
-                       : (best + d);
-        }
-        if (ok_l) {
-            return best - d;
-        }
-        if (ok_r) {
-            return best + d;
-        }
+        --i;
     }
-    return std::nullopt;
+
+    std::optional<size_t> right_opt;
+    size_t j = best + 1;
+    while (j < total_samples_) {
+        const size_t g = head_offset_ + j;
+        const size_t blk_idx = g / kBlockSize;
+        const size_t off = g % kBlockSize;
+        const DataBlock& blk = *blocks_[blk_idx];
+        if (!block_has_any_finite(blk)) {
+            const size_t rem_in_blk = blk.count - off;
+            j += rem_in_blk;
+            continue;
+        }
+        if (row_has_finite(j)) {
+            right_opt = j;
+            break;
+        }
+        ++j;
+    }
+
+    if (left_opt && right_opt) {
+        const double dl = std::abs(timestamp_at(*left_opt) - x);
+        const double dr = std::abs(timestamp_at(*right_opt) - x);
+        return (dl <= dr) ? left_opt : right_opt;
+    }
+    return left_opt ? left_opt : right_opt;
+}
+
+std::optional<size_t> TimeSeriesStore::find_nearest_sample_in_range(
+    size_t channel_idx,
+    size_t idx_lo,
+    size_t idx_hi,
+    double target_x,
+    double target_y,
+    double x_scale_px,
+    double y_scale_px) const noexcept {
+    if (channel_idx >= meta_.size() || idx_lo >= idx_hi || idx_hi > total_samples_ ||
+        !std::isfinite(target_x) || !std::isfinite(target_y) ||
+        !std::isfinite(x_scale_px) || !std::isfinite(y_scale_px)) {
+        return std::nullopt;
+    }
+
+    std::optional<size_t> best_idx;
+    long double best_d2 = std::numeric_limits<long double>::infinity();
+    const auto pixel_delta = [](double value, double target, double scale) -> long double {
+        if (scale == 0.0) {
+            return 0.0L;
+        }
+        const long double delta = static_cast<long double>(value) - target;
+        if (std::isinf(delta)) {
+            return static_cast<long double>(value) * scale - static_cast<long double>(target) * scale;
+        }
+        return delta * scale;
+    };
+    const auto squared = [](long double value) { return value * value; };
+
+    const size_t begin = head_offset_ + idx_lo;
+    const size_t end = head_offset_ + idx_hi;
+    const size_t first_block = begin / kBlockSize;
+    const size_t last_block = (end - 1) / kBlockSize;
+    const size_t center = (head_offset_ + std::clamp(lower_bound_ts(target_x), idx_lo, idx_hi - 1)) /
+                          kBlockSize;
+
+    auto visit = [&](size_t block_idx) {
+        const DataBlock& blk = *blocks_[block_idx];
+        const size_t block_base = block_idx * kBlockSize;
+        const size_t first = block_idx == first_block ? begin - block_base : 0;
+        const size_t last = std::min<size_t>(blk.count, end - block_base);
+        const long double dx2 = squared(pixel_delta(
+            std::clamp(target_x, blk.ts[first], blk.ts[last - 1]), target_x, x_scale_px));
+        const bool can_improve_tie = best_idx && block_base + first - head_offset_ < *best_idx;
+        if (best_idx && (dx2 > best_d2 || (dx2 == best_d2 && !can_improve_tie))) {
+            return false;
+        }
+        const ChannelBlock& cb = blk.ch[channel_idx];
+        if (cb.finite_count == 0) {
+            return true;
+        }
+        const long double dy2 = squared(pixel_delta(
+            std::clamp(target_y, cb.min_v, cb.max_v), target_y, y_scale_px));
+        const long double lower_d2 = dx2 + dy2;
+        if (best_idx && (lower_d2 > best_d2 || (lower_d2 == best_d2 && !can_improve_tie))) {
+            return true;
+        }
+        for (size_t off = first; off < last; ++off) {
+            const double y = cb.values[off];
+            if (!std::isfinite(y)) {
+                continue;
+            }
+            const long double d2 = squared(pixel_delta(blk.ts[off], target_x, x_scale_px)) +
+                                   squared(pixel_delta(y, target_y, y_scale_px));
+            const size_t idx = block_base + off - head_offset_;
+            if (!best_idx || d2 < best_d2 || (d2 == best_d2 && idx < *best_idx)) {
+                best_idx = idx;
+                best_d2 = d2;
+            }
+        }
+        return true;
+    };
+
+    visit(center);
+    for (size_t b = center; b > first_block && visit(b - 1); --b) {
+    }
+    for (size_t b = center + 1; b <= last_block && visit(b); ++b) {
+    }
+
+    return best_idx;
 }
 
 std::pair<size_t, size_t> TimeSeriesStore::index_range(double x_min, double x_max) const {
@@ -856,7 +1129,7 @@ StoreSnapshot TimeSeriesStore::create_snapshot() const {
     }
 
     for (size_t b = 0; b < blocks_.size(); ++b) {
-        const DataBlock& blk = blocks_[b];
+        const DataBlock& blk = *blocks_[b];
         const size_t start_off = (b == 0) ? head_offset_ : 0;
         const size_t end_off = blk.count;
         for (size_t off = start_off; off < end_off; ++off) {
@@ -864,6 +1137,27 @@ StoreSnapshot TimeSeriesStore::create_snapshot() const {
             for (size_t c = 0; c < meta_.size(); ++c) {
                 snap.channels[c].push_back(blk.ch[c].values[off]);
             }
+        }
+    }
+    return snap;
+}
+
+ExportSnapshot TimeSeriesStore::create_export_snapshot() const {
+    ExportSnapshot snap;
+    snap.channel_names.reserve(meta_.size());
+    for (const auto& m : meta_) {
+        snap.channel_names.push_back(m.name);
+    }
+    snap.total_samples = total_samples_;
+    snap.head_offset = head_offset_;
+    snap.blocks.reserve(blocks_.size());
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        const auto& blk = blocks_[b];
+        const bool is_last_partial = (b + 1 == blocks_.size()) && (blk->count < kBlockSize);
+        if (is_last_partial) {
+            snap.blocks.push_back(std::make_shared<const DataBlock>(*blk));
+        } else {
+            snap.blocks.push_back(blk);
         }
     }
     return snap;

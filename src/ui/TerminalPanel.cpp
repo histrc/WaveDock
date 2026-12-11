@@ -131,14 +131,19 @@ bool icontains(const std::string& haystack, const char* needle) {
 
 } // namespace
 
-bool TerminalPanel::matches_filter(const TerminalEntry& e) const {
+void TerminalPanel::ensure_hex_line(TerminalEntry& e) {
+    if (e.hex_line.empty() && !e.raw_bytes.empty()) {
+        e.hex_line = format_hex(e.raw_bytes);
+        total_stored_bytes_ += e.hex_line.size();
+    }
+}
+
+bool TerminalPanel::matches_filter(TerminalEntry& e) {
     if (filter_buf_[0] == '\0') {
         return true;
     }
     if (hex_display_) {
-        if (e.hex_line.empty() && !e.raw_bytes.empty()) {
-            e.hex_line = format_hex(e.raw_bytes);
-        }
+        ensure_hex_line(e);
         return icontains(e.hex_line, filter_buf_);
     }
     return icontains(e.text_line, filter_buf_);
@@ -156,15 +161,14 @@ void TerminalPanel::ensure_filter_cache() {
     filter_cache_dirty_ = false;
     filtered_seqs_.clear();
 
-    if (cached_filter_str_.empty()) {
-        return;
-    }
-
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        if (matches_filter(entries_[i])) {
-            filtered_seqs_.push_back(first_entry_seq_ + i);
+    if (!cached_filter_str_.empty()) {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (matches_filter(entries_[i])) {
+                filtered_seqs_.push_back(first_entry_seq_ + i);
+            }
         }
     }
+    enforce_memory_budget();
 }
 
 void TerminalPanel::push_entry(TerminalEntry&& entry) {
@@ -179,6 +183,21 @@ void TerminalPanel::push_entry(TerminalEntry&& entry) {
         }
     }
 
+    enforce_memory_budget();
+}
+
+void TerminalPanel::enforce_memory_budget() {
+    if (!hex_display_ && total_stored_bytes_ > kMaxTerminalBytes) {
+        for (auto& entry : entries_) {
+            if (!entry.raw_bytes.empty() && !entry.hex_line.empty()) {
+                total_stored_bytes_ -= entry.hex_line.size();
+                std::string{}.swap(entry.hex_line);
+            }
+            if (total_stored_bytes_ <= kMaxTerminalBytes) {
+                break;
+            }
+        }
+    }
     while (entries_.size() > kMaxTerminalEntries || total_stored_bytes_ > kMaxTerminalBytes) {
         const auto& front = entries_.front();
         const size_t front_bytes = front.raw_bytes.size() + front.text_line.size() + front.hex_line.size();
@@ -201,6 +220,7 @@ void TerminalPanel::append_rx(std::span<const uint8_t> bytes) {
     }
 
     rx_line_buf_.insert(rx_line_buf_.end(), bytes.begin(), bytes.end());
+    rx_buf_last_time_ = std::chrono::steady_clock::now();
     if (rx_line_buf_.size() > 65536) {
         const size_t drop = rx_line_buf_.size() - 8192;
         rx_line_buf_.erase(rx_line_buf_.begin(), rx_line_buf_.begin() + static_cast<ptrdiff_t>(drop));
@@ -223,10 +243,10 @@ void TerminalPanel::append_rx(std::span<const uint8_t> bytes) {
             } else {
                 slice_len = utf8_safe_split_len(rem, kMaxLineSliceBytes);
             }
-        } else if (rem.size() >= kMaxLineSliceBytes) {
+        } else if (rem.size() >= kMaxLineSliceBytes || hex_display_) {
             slice_len = utf8_safe_split_len(rem, kMaxLineSliceBytes);
         } else {
-            // Wait for '\n' or a fuller slice so UTF-8 and lines stay intact.
+            // Wait briefly for '\n' or idle timeout so UTF-8 and lines stay intact.
             break;
         }
 
@@ -278,6 +298,42 @@ void TerminalPanel::append_system(const std::string& msg, bool is_error) {
     e.text_line = msg;
     e.hex_line = msg;
     push_entry(std::move(e));
+}
+
+void TerminalPanel::flush_pending_rx(bool discard_only) {
+    if (rx_line_buf_.empty()) {
+        return;
+    }
+    if (discard_only || pause_log_) {
+        rx_line_buf_.clear();
+        return;
+    }
+
+    const std::string ts = current_time_hms();
+    size_t consumed = 0;
+    while (consumed < rx_line_buf_.size()) {
+        auto rem = std::span<const uint8_t>(rx_line_buf_).subspan(consumed);
+        const size_t slice_len = utf8_safe_split_len(rem, kMaxLineSliceBytes);
+        auto slice = rem.subspan(0, slice_len);
+        TerminalEntry e;
+        e.kind = TerminalEntry::Kind::Rx;
+        e.time_str = ts;
+        e.raw_bytes.assign(slice.begin(), slice.end());
+        e.text_line = sanitize_ascii_utf8(slice);
+        push_entry(std::move(e));
+        consumed += slice_len;
+    }
+    rx_line_buf_.clear();
+}
+
+void TerminalPanel::tick_idle_flush() {
+    if (rx_line_buf_.empty() || pause_log_) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if ((now - rx_buf_last_time_) >= std::chrono::milliseconds(120)) {
+        flush_pending_rx(false);
+    }
 }
 
 void TerminalPanel::clear() {
@@ -391,13 +447,11 @@ void TerminalPanel::render(ImFont* mono_font,
                 const size_t entry_idx = has_filter
                     ? static_cast<size_t>(filtered_seqs_[static_cast<size_t>(row)] - first_entry_seq_)
                     : static_cast<size_t>(row);
-                const TerminalEntry& e = entries_[entry_idx];
+                TerminalEntry& e = entries_[entry_idx];
 
                 const std::string* body_ptr = &e.text_line;
                 if (hex_display_) {
-                    if (e.hex_line.empty() && !e.raw_bytes.empty()) {
-                        e.hex_line = format_hex(e.raw_bytes);
-                    }
+                    ensure_hex_line(e);
                     body_ptr = &e.hex_line;
                 }
 
@@ -422,6 +476,10 @@ void TerminalPanel::render(ImFont* mono_font,
                 ImGui::SameLine(0.0f, 6.0f);
                 ImGui::TextUnformatted(body_ptr->c_str());
             }
+        }
+
+        if (total_stored_bytes_ > kMaxTerminalBytes) {
+            enforce_memory_budget();
         }
 
         if (auto_scroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 24.0f) {

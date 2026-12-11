@@ -58,6 +58,9 @@ add_library(wavedock_core STATIC
     src/core/SignalSimulator.cpp
     src/core/CsvExporter.cpp
     src/core/FormatTemplate.cpp
+    src/core/NumberFormat.cpp
+    src/core/RateMeter.cpp
+    src/core/SerialTimestampAssigner.cpp
     src/protocol/ProtocolParser.cpp
     src/serial/SerialPort.cpp
 )

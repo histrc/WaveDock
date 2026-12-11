@@ -12,7 +12,7 @@ App::App(HWND hwnd, float dpi_scale, ThemeFonts fonts)
     : hwnd_(hwnd),
       dpi_scale_(dpi_scale),
       fonts_(fonts),
-      metric_window_start_(std::chrono::steady_clock::now()) {
+      metric_display_time_(std::chrono::steady_clock::now()) {
     top_bar_.refresh_port_list();
     store_.apply_palette(theme_waveform_palette(dark_mode_));
 
@@ -32,6 +32,7 @@ void App::on_dpi_changed(float dpi_scale, ThemeFonts fonts) {
 
 void App::enable_smoke_test_mode() {
     simulator_active_ = true;
+    last_capture_source_ = CaptureSource::Simulator;
     simulator_.reset();
     simulator_.set_sample_rate(top_bar_.selected_sim_rate_hz());
     plot_panel_.set_show_cursors(true);
@@ -50,6 +51,12 @@ void App::enable_smoke_test_mode() {
         sim_time_base_ = 0.0;
         sim_anchor_sample_ = 0;
         has_sim_anchor_ = true;
+        has_raw_rx_byte_ = has_valid_rx_byte_ = true;
+        last_raw_rx_byte_time_ = last_valid_rx_byte_time_ = capture_start_;
+        has_rx_frame_ = true;
+        last_rx_frame_time_ = capture_start_;
+        total_parsed_frames_ += batch_frames_.size();
+        sim_rx_bytes_total_ += init_bytes.size();
         const double dt = 1.0 / static_cast<double>(simulator_.sample_rate());
         for (size_t i = 0; i < batch_frames_.size(); ++i) {
             const double t = static_cast<double>(i) * dt;
@@ -61,7 +68,7 @@ void App::enable_smoke_test_mode() {
 
 void App::step_smoke_test_frame(int frame_idx) {
     if (frame_idx == 2 && store_.channel_count() > 2) {
-        store_.channel_meta(2).y_axis = 1;
+        store_.channel_info(2).y_axis = 1;
     } else if (frame_idx == 4) {
         plot_panel_.set_following(false);
     } else if (frame_idx == 7) {
@@ -69,13 +76,31 @@ void App::step_smoke_test_frame(int frame_idx) {
     }
 }
 
-void App::begin_discontinuity(bool reset_parser) {
+void App::begin_discontinuity(bool reset_parser, bool discard_first_line) {
     if (reset_parser) {
-        parser_.notify_discontinuity();
+        parser_.notify_discontinuity(discard_first_line);
     }
     if (!store_.empty()) {
         pending_gap_break_ = true;
     }
+}
+
+void App::reset_capture_session(bool discard_first_text_line) {
+    terminal_panel_.flush_pending_rx(false);
+    store_.clear_all();
+    parser_.reset();
+    if (discard_first_text_line) {
+        parser_.notify_discontinuity(true);
+    }
+    plot_panel_.reset_view_for_new_session();
+    capture_started_ = false;
+    last_sample_time_sec_ = 0.0;
+    serial_ts_assigner_.reset();
+    has_sim_anchor_ = false;
+    sim_anchor_sample_ = 0;
+    sim_time_base_ = 0.0;
+    pending_gap_break_ = false;
+    reset_metrics();
 }
 
 void App::ingest_parsed_frame(double timestamp_sec, const ParsedFrame& frame) {
@@ -107,28 +132,90 @@ void App::send_bytes(std::span<const uint8_t> bytes) {
     }
 }
 
-void App::update_metrics(size_t new_rx_bytes, size_t new_frames) {
-    metric_rx_bytes_ += new_rx_bytes;
-    metric_frames_ += new_frames;
+void App::reset_metrics() {
+    rx_byte_rate_meter_.reset();
+    frame_rate_meter_.reset();
+    rx_kbps_ = 0.0;
+    sample_hz_ = 0.0;
+    metric_primed_ = false;
+    metric_display_time_ = std::chrono::steady_clock::now();
+    has_raw_rx_byte_ = has_valid_rx_byte_ = false;
+    last_raw_rx_byte_time_ = last_valid_rx_byte_time_ = {};
+    has_protocol_cutoff_ = false;
+    has_rx_frame_ = false;
+    last_rx_frame_time_ = {};
+    sim_rx_bytes_total_ = 0;
+    total_parsed_frames_ = 0;
+}
 
+void App::refresh_metrics_display() {
     const auto now = std::chrono::steady_clock::now();
-    const double elapsed = std::chrono::duration<double>(now - metric_window_start_).count();
-    if (elapsed >= 0.25) {
-        rx_kbps_ = (static_cast<double>(metric_rx_bytes_) / 1024.0) / elapsed;
-        sample_hz_ = static_cast<double>(metric_frames_) / elapsed;
-        metric_rx_bytes_ = 0;
-        metric_frames_ = 0;
-        metric_window_start_ = now;
+    const double elapsed = std::chrono::duration<double>(now - metric_display_time_).count();
+    const bool fast_initial = !metric_primed_ &&
+                              (frame_rate_meter_.has_estimate() || rx_byte_rate_meter_.has_estimate());
+    if (elapsed >= 0.20 || fast_initial) {
+        rx_kbps_ = rx_byte_rate_meter_.rate(now) / 1024.0;
+        sample_hz_ = frame_rate_meter_.rate(now);
+        if (rx_kbps_ > 0.0 || sample_hz_ > 0.0) {
+            metric_primed_ = true;
+        }
+        metric_display_time_ = now;
     }
 }
 
+TopBarMetrics App::build_topbar_metrics() const {
+    TopBarMetrics m;
+    m.rx_kbps = rx_kbps_;
+    m.sample_hz = sample_hz_;
+    m.fps = ImGui::GetIO().Framerate;
+
+    const bool serial_connected = serial_.is_open();
+    const auto now = std::chrono::steady_clock::now();
+    m.protocol = parser_.protocol();
+    m.simulator_paused = simulator_active_ && simulator_.is_paused();
+    m.total_parsed_frames = total_parsed_frames_;
+    if (has_raw_rx_byte_) {
+        m.last_rx_age_sec = std::max(
+            0.0, std::chrono::duration<double>(now - last_raw_rx_byte_time_).count());
+    }
+
+    if (serial_connected) {
+        m.total_rx_bytes = serial_.rx_bytes_total();
+        m.raw_rx_bytes = serial_.rx_raw_bytes_total();
+        m.dropped_bytes = serial_.rx_dropped_bytes();
+        m.comm_errors = serial_.rx_comm_errors();
+    } else if (simulator_active_) {
+        m.raw_rx_bytes = m.total_rx_bytes = sim_rx_bytes_total_;
+    }
+
+    m.rx_state = classify_rx_activity({
+        .active = serial_connected || simulator_active_,
+        .has_rx_frame = has_rx_frame_,
+        .last_rx_frame_time = last_rx_frame_time_,
+        .has_valid_rx_byte = has_valid_rx_byte_,
+        .last_valid_rx_byte_time = last_valid_rx_byte_time_,
+        .has_raw_rx_byte = has_raw_rx_byte_,
+        .last_raw_rx_byte_time = last_raw_rx_byte_time_,
+        .now = now
+    });
+    return m;
+}
+
 void App::tick() {
+    if (in_tick_) {
+        return;
+    }
+    in_tick_ = true;
+    struct TickReset {
+        bool& f;
+        ~TickReset() { f = false; }
+    } tick_guard{in_tick_};
+
     if (store_.empty() && capture_started_) {
         capture_started_ = false;
-        has_prev_arrival_ = false;
+        serial_ts_assigner_.reset();
         has_sim_anchor_ = false;
         last_sample_time_sec_ = 0.0;
-        prev_arrival_sec_ = 0.0;
         sim_time_base_ = 0.0;
         pending_gap_break_ = false;
     }
@@ -147,63 +234,91 @@ void App::tick() {
         send_bytes(bytes);
     });
 
-    size_t rx_bytes_tick = 0;
-    size_t decoded_frames = 0;
-
-    // Drain serial events even if open_ just flipped to false so trailing RX data is preserved.
+    // Drain trailing data and the disconnect event even after the worker marks the port closed.
+    const auto record_raw_rx = [&](auto arrival_time) {
+        if (!has_raw_rx_byte_ || arrival_time > last_raw_rx_byte_time_) {
+            last_raw_rx_byte_time_ = arrival_time;
+        }
+        has_raw_rx_byte_ = true;
+    };
     serial_events_.clear();
     serial_.drain_events(serial_events_);
     for (const SerialEvent& ev : serial_events_) {
+        if (ev.session_id != 0 && ev.session_id != active_serial_session_) {
+            continue;
+        }
         switch (ev.kind) {
         case SerialEvent::Kind::Data: {
-            rx_bytes_tick += ev.bytes.size();
+            record_raw_rx(ev.arrival_time);
+            if (has_protocol_cutoff_) {
+                if (ev.arrival_time < protocol_cutoff_time_) {
+                    break;
+                }
+                has_protocol_cutoff_ = false;
+            }
+            has_valid_rx_byte_ = true;
+            last_valid_rx_byte_time_ = ev.arrival_time;
+            rx_byte_rate_meter_.record(ev.arrival_time, ev.bytes.size());
             terminal_panel_.append_rx(ev.bytes);
 
             batch_frames_.clear();
             parser_.feed(ev.bytes, [&](const ParsedFrame& frame) {
                 batch_frames_.push_back(frame);
             });
-            decoded_frames += batch_frames_.size();
+            if (!batch_frames_.empty()) {
+                has_rx_frame_ = true;
+                last_rx_frame_time_ = ev.arrival_time;
+                frame_rate_meter_.record(ev.arrival_time, batch_frames_.size());
+                total_parsed_frames_ += batch_frames_.size();
+            }
 
             if (!batch_frames_.empty() && !is_paused) {
                 if (!capture_started_) {
                     capture_started_ = true;
                     capture_start_ = ev.arrival_time;
                     last_sample_time_sec_ = 0.0;
-                    prev_arrival_sec_ = 0.0;
-                    has_prev_arrival_ = false;
+                    serial_ts_assigner_.reset();
                     has_sim_anchor_ = false;
                 }
                 const double arr_sec = std::max(
                     0.0, std::chrono::duration<double>(ev.arrival_time - capture_start_).count());
 
-                double t_start = store_.empty() ? 0.0 : last_sample_time_sec_;
-                if (has_prev_arrival_ && prev_arrival_sec_ > t_start) {
-                    t_start = prev_arrival_sec_;
-                }
-
-                const bool had_idle_gap = !store_.empty() && ((t_start - last_sample_time_sec_) > 0.15);
-                if (!store_.empty() && (pending_gap_break_ || had_idle_gap)) {
-                    store_.append_gap(last_sample_time_sec_ + 1e-6);
-                }
+                const BatchTimestamps ts = serial_ts_assigner_.assign(
+                    arr_sec, batch_frames_.size(), pending_gap_break_);
                 pending_gap_break_ = false;
 
-                const double n_dbl = static_cast<double>(batch_frames_.size());
-                const double t1 = std::max(arr_sec, t_start + 1e-7 * n_dbl);
-                for (size_t i = 0; i < batch_frames_.size(); ++i) {
-                    const double alpha = static_cast<double>(i + 1) / n_dbl;
-                    const double t = t_start + (t1 - t_start) * alpha;
-                    ingest_parsed_frame(t, batch_frames_[i]);
+                if (!store_.empty() && ts.insert_gap) {
+                    store_.append_gap(ts.gap_ts);
                 }
-                last_sample_time_sec_ = t1;
-                prev_arrival_sec_ = t1;
-                has_prev_arrival_ = true;
+
+                for (size_t i = 0; i < batch_frames_.size(); ++i) {
+                    ingest_parsed_frame(
+                        ts.timestamp_for(i, batch_frames_.size()), batch_frames_[i]);
+                }
+                last_sample_time_sec_ = ts.last_ts;
             }
             break;
         }
         case SerialEvent::Kind::RxOverflow:
-            begin_discontinuity(true);
+            if (ev.dropped_bytes > 0) {
+                record_raw_rx(ev.arrival_time);
+            }
+            begin_discontinuity(true, true);
+            status_msg_ = ev.message;
             terminal_panel_.append_system(ev.message, true);
+            break;
+
+        case SerialEvent::Kind::CommError:
+            if (ev.dropped_bytes > 0 || ev.comm_error_flags != 0) {
+                record_raw_rx(ev.arrival_time);
+            }
+            if (ev.resync) {
+                begin_discontinuity(true, true);
+            }
+            if (ev.notify_user && !ev.message.empty()) {
+                status_msg_ = ev.message;
+                terminal_panel_.append_system(ev.message, true);
+            }
             break;
 
         case SerialEvent::Kind::TxError:
@@ -222,7 +337,10 @@ void App::tick() {
 
         case SerialEvent::Kind::Disconnected:
             serial_was_open_ = false;
+            active_serial_session_ = 0;
+            terminal_panel_.flush_pending_rx(false);
             begin_discontinuity(true);
+            reset_metrics();
             terminal_panel_.stop_timed_send();
             status_msg_ = ev.message;
             terminal_panel_.append_system(ev.message, true);
@@ -233,14 +351,23 @@ void App::tick() {
     if (simulator_active_) {
         const SimBatch sim = simulator_.generate_pending_batch(parser_.protocol());
         if (!sim.bytes.empty()) {
-            rx_bytes_tick += sim.bytes.size();
+            record_raw_rx(sim.timestamp);
+            has_valid_rx_byte_ = true;
+            last_valid_rx_byte_time_ = sim.timestamp;
+            sim_rx_bytes_total_ += sim.bytes.size();
+            rx_byte_rate_meter_.record(sim.timestamp, sim.bytes.size());
             terminal_panel_.append_rx(sim.bytes);
 
             batch_frames_.clear();
             parser_.feed(sim.bytes, [&](const ParsedFrame& frame) {
                 batch_frames_.push_back(frame);
             });
-            decoded_frames += batch_frames_.size();
+            if (!batch_frames_.empty()) {
+                has_rx_frame_ = true;
+                last_rx_frame_time_ = sim.timestamp;
+                frame_rate_meter_.record(sim.timestamp, batch_frames_.size());
+                total_parsed_frames_ += batch_frames_.size();
+            }
 
             if (!batch_frames_.empty() && !is_paused) {
                 const auto now = std::chrono::steady_clock::now();
@@ -271,13 +398,12 @@ void App::tick() {
                     ingest_parsed_frame(t, batch_frames_[i]);
                     last_sample_time_sec_ = t;
                 }
-                prev_arrival_sec_ = last_sample_time_sec_;
-                has_prev_arrival_ = true;
             }
         }
     }
 
-    update_metrics(rx_bytes_tick, decoded_frames);
+    terminal_panel_.tick_idle_flush();
+    refresh_metrics_display();
 }
 
 void App::build_default_dock_layout(unsigned int dockspace_id, float width, float height) {
@@ -306,9 +432,8 @@ void App::render() {
     const TopBarActions actions = top_bar_.render(
         serial_.is_open(),
         simulator_active_,
-        rx_kbps_,
-        sample_hz_,
-        ImGui::GetIO().Framerate,
+        build_topbar_metrics(),
+        dpi_scale_,
         dark_mode_,
         status_msg_);
 
@@ -321,23 +446,44 @@ void App::render() {
         terminal_panel_.stop_timed_send();
         if (serial_.is_open()) {
             serial_.close();
+            active_serial_session_ = 0;
             serial_was_open_ = false;
+            terminal_panel_.flush_pending_rx(false);
             begin_discontinuity(true);
+            reset_metrics();
             status_msg_.clear();
             terminal_panel_.append_system("串口已断开。");
         } else {
+            const bool was_sim = simulator_active_;
             simulator_active_ = false;
             has_sim_anchor_ = false;
             const SerialConfig cfg = top_bar_.build_serial_config();
             std::string err;
             if (serial_.open(cfg, &err)) {
                 serial_was_open_ = true;
-                begin_discontinuity(true);
+                active_serial_session_ = serial_.session_id();
+                if (last_capture_source_ == CaptureSource::Simulator ||
+                    (last_capture_source_ == CaptureSource::Serial && cfg.port != last_serial_port_) ||
+                    store_.empty()) {
+                    reset_capture_session(true);
+                } else {
+                    terminal_panel_.flush_pending_rx(false);
+                    begin_discontinuity(true, true);
+                    reset_metrics();
+                }
+                last_capture_source_ = CaptureSource::Serial;
+                last_serial_port_ = cfg.port;
                 status_msg_.clear();
                 terminal_panel_.append_system(
                     "已连接到 " + cfg.port + " (" + std::to_string(cfg.baud_rate) + " bps)");
             } else {
                 serial_was_open_ = false;
+                active_serial_session_ = 0;
+                if (was_sim) {
+                    terminal_panel_.flush_pending_rx(false);
+                    begin_discontinuity(true);
+                    reset_metrics();
+                }
                 status_msg_ = err;
                 terminal_panel_.append_system(err, true);
             }
@@ -349,18 +495,28 @@ void App::render() {
         if (simulator_active_) {
             simulator_active_ = false;
             has_sim_anchor_ = false;
+            terminal_panel_.flush_pending_rx(false);
             begin_discontinuity(true);
+            reset_metrics();
             terminal_panel_.append_system("已停止信号模拟。");
         } else {
             if (serial_.is_open()) {
                 serial_.close();
                 serial_was_open_ = false;
             }
+            active_serial_session_ = 0;
+            if (last_capture_source_ == CaptureSource::Serial || store_.empty()) {
+                reset_capture_session(false);
+            } else {
+                terminal_panel_.flush_pending_rx(false);
+                begin_discontinuity(true, false);
+                reset_metrics();
+            }
             simulator_active_ = true;
+            last_capture_source_ = CaptureSource::Simulator;
             simulator_.reset();
             simulator_.set_sample_rate(top_bar_.selected_sim_rate_hz());
             has_sim_anchor_ = false;
-            begin_discontinuity(true);
             status_msg_.clear();
             terminal_panel_.append_system(
                 "已开启模拟信号 (" + std::to_string(simulator_.sample_rate()) + " Hz)");
@@ -369,14 +525,19 @@ void App::render() {
 
     if (actions.sim_rate_changed) {
         simulator_.set_sample_rate(top_bar_.selected_sim_rate_hz());
-        has_sim_anchor_ = false;
-        begin_discontinuity(true);
+        if (simulator_active_) {
+            has_sim_anchor_ = false;
+            begin_discontinuity(true);
+            reset_metrics();
+        }
     }
 
     if (actions.protocol_changed) {
+        protocol_cutoff_time_ = std::chrono::steady_clock::now();
+        const bool serial_connected = serial_.is_open();
         parser_.set_protocol(top_bar_.state().protocol);
-        begin_discontinuity(true);
-        has_sim_anchor_ = false;
+        reset_capture_session(serial_connected);
+        has_protocol_cutoff_ = serial_connected;
         terminal_panel_.append_system(
             std::string("解析协议切换为: ") + protocol_display_name(top_bar_.state().protocol));
     }
@@ -400,7 +561,7 @@ void App::render() {
 
     // Main DockSpace below TopBar
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float bar_height = ImGui::GetFrameHeight() + 18.0f * std::clamp(dpi_scale_, 1.0f, 3.0f);
+    const float bar_height = TopBar::bar_height(dpi_scale_);
     const ImVec2 dock_pos(vp->WorkPos.x, vp->WorkPos.y + bar_height);
     const ImVec2 dock_size(vp->WorkSize.x, std::max(100.0f, vp->WorkSize.y - bar_height));
 
@@ -437,15 +598,17 @@ void App::render() {
         send_bytes(bytes);
     };
 
-    channel_panel_.render(store_, fonts_.mono, hwnd_);
+    channel_panel_.render(store_, fonts_.mono, hwnd_, [this]() { tick(); });
     plot_panel_.render(store_, fonts_.mono, dpi_scale_);
     if (plot_panel_.consume_clear_requested()) {
-        parser_.notify_discontinuity();
+        parser_.reset();
+        if (serial_.is_open()) {
+            parser_.notify_discontinuity(true);
+        }
         capture_started_ = false;
-        has_prev_arrival_ = false;
+        serial_ts_assigner_.reset();
         has_sim_anchor_ = false;
         last_sample_time_sec_ = 0.0;
-        prev_arrival_sec_ = 0.0;
         sim_time_base_ = 0.0;
         pending_gap_break_ = false;
     }

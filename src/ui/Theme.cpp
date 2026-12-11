@@ -338,12 +338,14 @@ void apply_theme(bool dark_mode, HWND hwnd, float dpi_scale) {
     plot_style.LegendPadding = ImVec2(8.0f * scale, 6.0f * scale);
     plot_style.LegendInnerPadding = ImVec2(6.0f * scale, 4.0f * scale);
     plot_style.MousePosPadding = ImVec2(10.0f * scale, 10.0f * scale);
+    plot_style.FitPadding = ImVec2(0.0f, 0.12f);
     plot_style.MajorTickLen = ImVec2(10.0f * scale, 10.0f * scale);
     plot_style.MinorTickLen = ImVec2(5.0f * scale, 5.0f * scale);
 
     ImGui::GetStyle() = style;
     ImPlot::GetStyle() = plot_style;
     ImPlot::GetInputMap().OverrideMod = ImGuiMod_None;
+    ImPlot::GetInputMap().Fit = ImGuiMouseButton_Middle;
 
     if (hwnd) {
         BOOL dark = dark_mode ? TRUE : FALSE;

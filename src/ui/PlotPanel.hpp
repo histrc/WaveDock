@@ -11,13 +11,22 @@ namespace wavedock {
 
 class PlotPanel {
 public:
+    static constexpr double kDefaultFollowWindowSec = 10.0;
+    static constexpr double kMinFollowWindowSec = 0.001;
+    static constexpr double kMaxFollowWindowSec = 86400.0;
+
     void render(TimeSeriesStore& store, ImFont* mono_font, float dpi_scale = 1.0f);
 
     bool is_paused() const noexcept { return paused_; }
     void set_paused(bool paused) noexcept { paused_ = paused; }
 
     bool is_following() const noexcept { return follow_x_; }
-    void set_following(bool follow) noexcept { follow_x_ = follow; }
+    void set_following(bool follow) noexcept;
+
+    bool is_auto_scale() const noexcept { return auto_fit_y_; }
+    void set_auto_scale(bool enabled) noexcept;
+
+    void reset_view_for_new_session() noexcept;
 
     bool show_cursors() const noexcept { return show_cursors_; }
     void set_show_cursors(bool show) noexcept { show_cursors_ = show; }
@@ -44,11 +53,13 @@ private:
                                float bar_w,
                                float track_h,
                                float dpi_scale) const;
+    void sync_follow_window_from_view() noexcept;
 
     bool paused_ = false;
     bool follow_x_ = true;
+    bool pending_fit_all_ = false;
     bool auto_fit_y_ = true;
-    double follow_window_sec_ = 10.0;
+    double follow_window_sec_ = kDefaultFollowWindowSec;
     bool clear_requested_ = false;
 
     TimelineDragMode timeline_drag_mode_ = TimelineDragMode::None;
@@ -57,6 +68,7 @@ private:
     double drag_start_mouse_x_ = 0.0;
     double drag_start_x_min_ = 0.0;
     double drag_start_x_max_ = 0.0;
+    double drag_start_px_to_sec_ = 0.0;
     bool pending_manual_x_limits_ = false;
     double manual_x_min_ = 0.0;
     double manual_x_max_ = 10.0;
@@ -69,16 +81,26 @@ private:
     double cursor_a_ = 0.0;
     double cursor_b_ = 0.0;
 
+    static constexpr float kDefaultCursorPanelHeight = 136.0f;
+    float cursor_panel_height_ = kDefaultCursorPanelHeight;
+    bool cursor_splitter_active_ = false;
+    bool cursor_splitter_suppress_drag_ = false;
+    float cursor_splitter_drag_start_y_ = 0.0f;
+    float cursor_splitter_drag_start_h_ = kDefaultCursorPanelHeight;
+
     bool show_markers_ = false;
     float line_weight_scale_ = 1.0f;
 
+    bool canvas_pan_active_ = false;
+    double canvas_pan_start_mouse_x_ = 0.0;
+    double canvas_pan_start_x_min_ = 0.0;
+    double canvas_pan_start_x_max_ = 0.0;
     bool has_canvas_rect_ = false;
     ImVec2 last_canvas_min_{0.0f, 0.0f};
     ImVec2 last_canvas_max_{0.0f, 0.0f};
     ImVec2 last_frame_min_{0.0f, 0.0f};
     ImVec2 last_frame_max_{0.0f, 0.0f};
     bool was_cursor_held_ = false;
-    bool pending_fit_all_ = false;
 
     ImPlotRect last_plot_limits_{0.0, 10.0, -1.0, 1.0};
     std::vector<double> scratch_x_;
